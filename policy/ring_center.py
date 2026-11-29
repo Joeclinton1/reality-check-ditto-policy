@@ -13,8 +13,11 @@ _WIDTH = .126 * _JAW
 def prepare_ring_center(motion, part, fit):
     """Move one pad against the visible rim while its opposite pad stays outside."""
     if (part.get("fixture_center") is None or fit["tilted"] or fit["raised"] > .0025
-            or not .005 <= fit["offset"] <= .015
             or len(fit["confidence"]) < 3 or fit["confidence"][-1] < .75):
+        return False
+    # A strongly visible flat ring can be centered as soon as the seat verifier flags it.
+    minimum_offset = .0048 if fit["confidence"][-1] >= .90 and fit["raised"] <= .001 else .005
+    if not minimum_offset <= fit["offset"] <= .015:
         return False
     source = np.asarray(fit["center"], dtype=float)
     target = np.asarray(part["target"], dtype=float)
@@ -22,7 +25,7 @@ def prepare_ring_center(motion, part, fit):
     travel = source - target
     travel[2] = 0.
     length = np.linalg.norm(travel)
-    if not .005 <= length <= .015:
+    if not minimum_offset <= length <= .015:
         return False
     outward = travel / length
     start = source + outward * (_RING_RADIUS + .5 * _WIDTH + .008)
