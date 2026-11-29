@@ -18,4 +18,16 @@ standing-tray v2, nut-pocket v1, fixture-retry-speed v2, motion-blending v5, bol
 
 Not merged: washer-bore v7 (broad +4/-1, holdout +4/-0, priority -2) and tray-speed v4 (broad -743 steps, but -3 holds, +1 stop).
 Per-agent notes, including failure diagnoses and next ideas, are in `notes/`.
-Combined-candidate regression: run name `orch-merged-v1` on the box (see the commit message / follow-up commit).
+
+## Combined regression (`orch-merged-v1`, this branch's `policy/`)
+
+| Panel | Base 260796f | Merged | Paired holds |
+|---|---|---|---|
+| public128 | 128/128, 97.13 | 128/128, 97.37 (-701 steps) | +0/-0 |
+| priority144 | 136/144, 86.58, 1 stop | 142/144, 90.16, 0 stops | +7/-1 (lost priorityrule_035-3) |
+| broad392 | 339/392, weighted 76.30, 5 stops | 346/392, weighted 78.19, 5 stops | +7/-0 |
+| freshpub128 | 127/128, 97.15 | 127/128, 97.36 | +0/-0 |
+| holdout392 | 338/392, weighted 78.83, 4 stops | 343/392, weighted 80.62, 4 stops | +5/-0 |
+| priority_holdout144 | 125/144, 80.08, 2 stops | 135/144, 85.74, 2 stops | +10/-0 |
+
+No new protective or act-budget stops. The one loss, priorityrule_035-3, comes from the M16 washer profile (m16-washer-tray v9).
