@@ -1,0 +1,78 @@
+diff -ruN -x __pycache__ -x '*.pyc' candidates/base-260796f/policy/ditto.py agents/standing-tray/cand-v2/policy/ditto.py
+--- candidates/base-260796f/policy/ditto.py	2026-11-29 11:11:49.186688336 +0000
++++ agents/standing-tray/cand-v2/policy/ditto.py	2026-11-29 11:19:39.409469773 +0000
+@@ -1084,6 +1084,8 @@
+             prepared = self._stage_nut(part)
+         if not prepared and can_stage and not prefer_stage:
+             prepared = self._stage_bolt(part)
++        if not prepared and self.attempt == 0:
++            prepared = self._prepare_standing_tray(part)
+         if not prepared and allow_staging:
+             prepared = rebranch_matching_fixture_second(self, part)
+         if prepared and check_pad_sweep and not clear_pad_sweep(self.motion, part):
+@@ -1120,6 +1122,34 @@
+             self.synthesized += self.motion.reference_kind == "analytical"
+         return prepared
+ 
++    def _prepare_standing_tray(self, part):
++        if (part["kind"] != "bolt" or part["destination"] != "tray"
++                or part["target_axis"][2] < .85 or abs(part["axis"][2]) >= .25):
++            return False
++        motion = self.motion
++        motion.active_part = part
++        _, rotation = motion.arm.pose(motion.target)
++        long_axis = part["fixture_yaw"] + math.pi / 2
++        peripheral = abs(part["source"][1]) > .46
++        if peripheral:
++            options = ((-.60, .55), (-.35, .45), (-.60, .8), (.40, .5))
++        else:
++            options = ((-.30, 0.), (.30, 0.), (-.60, 0.), (.60, 0.))
++        for lead, pull in options:
++            alternate = dict(part, _standing_lead=lead, _far_side_pull=pull)
++            for heading in (long_axis, long_axis + math.pi):
++                path = references(alternate, heading, 0)
++                mirrored = [Waypoint(k.phase, k.position, k.rotation @ np.diag([-1., -1., 1.]),
++                                     k.gripper, k.hold) for k in path]
++                for knots in sorted((path, mirrored), key=lambda w: np.linalg.norm(
++                        rotation_error(w[0].rotation, rotation))):
++                    plan = motion.compile(knots)
++                    if plan:
++                        motion.plan, motion.cursor, motion.ticks = plan, 0, 0
++                        motion.reference_kind = "analytical"
++                        return True
++        return False
++
+     def _prepare_far_side(self, part, pull=0.):
+         if self.expected_goals < 2 or not abs(float(part["source"][1])) > .47:
+             return False
+diff -ruN -x __pycache__ -x '*.pyc' candidates/base-260796f/policy/motion.py agents/standing-tray/cand-v2/policy/motion.py
+--- candidates/base-260796f/policy/motion.py	2026-11-29 11:11:49.182688302 +0000
++++ agents/standing-tray/cand-v2/policy/motion.py	2026-11-29 11:19:39.409469773 +0000
+@@ -197,7 +197,7 @@
+                 width = size / 1000.
+                 lead = (-.18 if side_plane and points_inward else .38) + (.06, .0, -.07, .13)[variant % 4]
+             if standing_tray:
+-                lead = -.6
++                lead = part.get("_standing_lead", -.6)
+             approach = unit(-UP + lead * unit(axis - UP * axis[2]) + outward_lean)
+             closing = unit(np.cross(approach, axis))
+         anchor += grip_offset * axis
+diff -ruN -x __pycache__ -x '*.pyc' candidates/base-260796f/policy/vision.py agents/standing-tray/cand-v2/policy/vision.py
+--- candidates/base-260796f/policy/vision.py	2026-11-29 11:11:49.182688302 +0000
++++ agents/standing-tray/cand-v2/policy/vision.py	2026-11-29 11:19:39.409469773 +0000
+@@ -910,6 +910,15 @@
+             continue
+         score, (kind, size), origin, rotation, pose = candidate
+         if destination == "tray" or (destination == "hole" and kind == "washer"):
++            if (destination == "tray" and kind == "bolt" and tray_slots == 2
++                    and abs(rotation[2, 0]) < .25 and abs(target_rotation[2, 0]) < .25
++                    and any(other_dest == "tray" and other_rot[2, 0] < -.85
++                            for _, other_dest, _, other_rot, _ in targets)):
++                length, _, head = PARTS[(kind, size)]
++                # Keep a lying bolt's full length inside the rim while
++                # leaving the opposite slot for its upright neighbor.
++                limit = max(0., .111 - (length + head) / 2. - .018)
++                local = (local[0], float(np.clip(local[1], -limit, limit)), local[2])
+             local = (*local[:2], local[2] - (SHAPES[(kind, size)] @ target_rotation.T)[:, 2].min())
+         target = transform_fixture(np.array([local]), fixture)[0]
+         axis = -rotation[:, 0] if kind == "bolt" else rotation[:, 2]

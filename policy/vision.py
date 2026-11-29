@@ -197,9 +197,10 @@ class _RecoverySearch:
     support: str
     target_axis: np.ndarray
     accept_placed: bool = False
+    radius: float = .125
 
     def accepts(self, origin, fixture_local, mode):
-        if np.linalg.norm(origin[:2] - self.centre) > .125:
+        if np.linalg.norm(origin[:2] - self.centre) > self.radius:
             return False
         x, y = fixture_local
         on_deck = -.029 < x < .127 and abs(y) < .117
@@ -221,7 +222,7 @@ class _RecoverySearch:
 
 
 def _fit_source(key, cameras, detections, fixture, already_used, images, floor=TABLE_Z,
-                search=None, alternatives=False, pose_hint=None):
+                search=None, alternatives=False, pose_hint=None, bolt_polarity=False):
     hypotheses = []
     def contact_terms(params):
         return [52. * math.sin(params[2] - fixture[2]), 25. * (params[3] - 1.0)]
@@ -294,12 +295,14 @@ def _fit_source(key, cameras, detections, fixture, already_used, images, floor=T
     if not hypotheses:
         return [] if alternatives else None
     hypotheses.sort(key=lambda h: h[0])
-    candidate_limit = 12 if key[0] == "nut" else (10 if alternatives else 1)
+    candidate_limit = 12 if key[0] == "nut" else (10 if alternatives or bolt_polarity else 1)
     candidates = []
     seen = []
     for score, key, mode, params, blob, primary, others in hypotheses:
         if any(mode == other_mode and np.linalg.norm(params[:2] - other[:2]) < .004 and
-               abs(math.sin(params[2] - other[2])) < .13 for other_mode, other in seen):
+               abs(math.sin(params[2] - other[2])) < .13 and
+               (not bolt_polarity or math.cos(params[2] - other[2]) > 0.)
+               for other_mode, other in seen):
             continue
         seen.append((mode, params))
 
@@ -328,7 +331,7 @@ def _fit_source(key, cameras, detections, fixture, already_used, images, floor=T
             if tip is not None:
                 origin[:2] += .80 * (tip - origin[:2])
         if all(np.linalg.norm(origin[:2] - xyz[:2]) > .033 for xyz in already_used):
-            if key[0] == "nut":
+            if key[0] == "nut" or bolt_polarity:
                 errors = []
                 similarity = []
                 for name, cam in cameras.items():
@@ -346,7 +349,7 @@ def _fit_source(key, cameras, detections, fixture, already_used, images, floor=T
                     err = _clipped_support(projected) - observed[2]
                     errors.append(np.sqrt(np.mean(err ** 2)) / max(10., scale) * 30.)
                     similarity.append(_silhouette_similarity(projected, observed[4], key))
-                if not similarity:
+                if not similarity or (bolt_polarity and len(similarity) != 2):
                     continue
                 fit = np.mean(errors) + 4. * (1. - np.mean(similarity)) - 5.3 * sum(similarity)
                 if len(similarity) == 1:
@@ -910,6 +913,15 @@ def _infer(obs, context):
             continue
         score, (kind, size), origin, rotation, pose = candidate
         if destination == "tray" or (destination == "hole" and kind == "washer"):
+            if (destination == "tray" and kind == "bolt" and tray_slots == 2
+                    and abs(rotation[2, 0]) < .25 and abs(target_rotation[2, 0]) < .25
+                    and any(other_dest == "tray" and other_rot[2, 0] < -.85
+                            for _, other_dest, _, other_rot, _ in targets)):
+                length, _, head = PARTS[(kind, size)]
+                # Keep a lying bolt's full length inside the rim while
+                # leaving the opposite slot for its upright neighbor.
+                limit = max(0., .111 - (length + head) / 2. - .018)
+                local = (local[0], float(np.clip(local[1], -limit, limit)), local[2])
             local = (*local[:2], local[2] - (SHAPES[(kind, size)] @ target_rotation.T)[:, 2].min())
         target = transform_fixture(np.array([local]), fixture)[0]
         axis = -rotation[:, 0] if kind == "bolt" else rotation[:, 2]
@@ -966,6 +978,28 @@ class Vision:
 
     def infer(self, obs):
         return _infer(obs, self)
+
+    def refine_staged_bolt(self, obs, proposal, staging_target):
+        if self.fixture is None or self.episode != obs["episode_id"]:
+            return None
+        cameras = {name: self.cameras[name] for name in ("left", "right") if name in self.cameras}
+        if len(cameras) != 2:
+            return None
+        current = {name: _decode(obs["images"][name]) for name in cameras}
+        if any(image is None for image in current.values()):
+            return None
+        centre = np.asarray(staging_target[:2])
+        search = _RecoverySearch(centre, np.asarray(proposal["target"]), proposal["destination"],
+                                 "bolt", "table", np.asarray(proposal["target_axis"]), radius=.085)
+        detections = _source_regions(cameras, current, self.initial_images, self.fixture)
+        fit = _fit_source(("bolt", proposal["size"]), cameras, detections, self.fixture, [], current,
+                          search=search, pose_hint="flat", bolt_polarity=True)
+        if fit is None:
+            return None
+        score, _, origin, rotation, pose = fit
+        return dict(proposal, source=origin.tolist(), axis=(-rotation[:, 0]).tolist(),
+                    yaw=math.atan2(rotation[1, 0], rotation[0, 0]), source_rotation=rotation.tolist(),
+                    source_pose=pose, source_floor=TABLE_Z, vision_error=float(score))
 
     def refine_source(self, obs, proposal):
         native = self._refine_source_native(obs, proposal)

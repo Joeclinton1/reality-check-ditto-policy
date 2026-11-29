@@ -1,0 +1,40 @@
+diff -ruN -x __pycache__ -x '*.pyc' candidates/base-260796f/policy/ditto.py agents/nut-pocket/cand-v1/policy/ditto.py
+--- candidates/base-260796f/policy/ditto.py	2026-11-29 11:11:49.186688336 +0000
++++ agents/nut-pocket/cand-v1/policy/ditto.py	2026-11-29 11:19:24.313372572 +0000
+@@ -1435,11 +1435,12 @@
+         return False
+ 
+     def _try_m24_proud_reseat(self, obs, part):
++        edge_first = self.attempt == 0 and part and abs(part["axis"][2]) < .35
+         if (not part or (part["kind"], part["size"], part["destination"]) != ("nut", 24, "pocket")
+                 or int(part.get("target_size", part["size"])) != 24
+                 or not self.motion.released or self.seating or self.staging_target is not None
+-                or self.recovery_center is not None or self.attempt < 1 or obs["step"] > 795
+-                or any(self._same_goal(part, goal) for goal in self.reseat_goals)):
++                or self.recovery_center is not None or (self.attempt < 1 and not edge_first)
++                or obs["step"] > 795 or any(self._same_goal(part, goal) for goal in self.reseat_goals)):
+             return False
+         from .m24_height_stereo import probe
+         observed = probe(self.vision, obs, part)
+@@ -1447,11 +1448,16 @@
+             return False
+         joint, views = observed["joint"], observed["views"]
+         centre = np.asarray(joint["xyz_mm"])
+-        if (joint["score"] < .43 or joint["raised_margin"] < .10
+-                or np.linalg.norm(centre[:2]) > 2.5 or not 4. <= centre[2] <= 8.
+-                or not 25 <= joint["yaw_deg"] <= 35
+-                or any(v["score"] < .39 or v["raised_margin"] < .025
+-                       or not 4. <= v["xyz_mm"][2] <= 8. for v in views)
++        if (np.linalg.norm(centre[:2]) > 2.5 or not 4. <= centre[2] <= 8.
++                or not 25 <= joint["yaw_deg"] <= 35 or joint["raised_margin"] < .10):
++            return False
++        if edge_first:
++            if fixture_seat_size(part) != 24 or joint["score"] < .38 or not any(
++                    v["score"] >= .46 and 4. <= v["xyz_mm"][2] <= 8.
++                    and 25 <= v["yaw_deg"] <= 35 for v in views):
++                return False
++        elif (joint["score"] < .43 or any(v["score"] < .39 or v["raised_margin"] < .025
++                or not 4. <= v["xyz_mm"][2] <= 8. for v in views)
+                 or abs(views[0]["xyz_mm"][2] - views[1]["xyz_mm"][2]) > 2.1):
+             return False
+         if self._reseat_nut(part, raised=True):

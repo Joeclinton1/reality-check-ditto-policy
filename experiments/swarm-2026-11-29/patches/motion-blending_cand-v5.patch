@@ -1,0 +1,41 @@
+diff -ruN -x __pycache__ -x '*.pyc' candidates/base-260796f/policy/ditto.py agents/motion-blending/cand-v5/policy/ditto.py
+--- candidates/base-260796f/policy/ditto.py	2026-11-29 11:11:49.186688336 +0000
++++ agents/motion-blending/cand-v5/policy/ditto.py	2026-11-29 11:31:55.538809923 +0000
+@@ -610,6 +610,7 @@
+         return bool(aligned)
+ 
+     def delta(self, obs):
++        self.wait_for_settle_sample = False
+         if self.cursor >= len(self.plan):
+             self.stage = "idle"
+             self.last_delta = np.zeros(6)
+@@ -659,13 +660,19 @@
+         self.last_delta = delta
+         if np.max(np.abs(q - self.target)) < (.004 if endpoint else cutoff):
+             error = np.max(np.abs(q - np.asarray(obs["proprio"]["joint_pos"])))
+-            settled = error < (.002 if knot.phase == "place" or (self.thin_part and knot.phase == "grasp") else .007)
++            tolerance = .002 if knot.phase == "place" or (self.thin_part and knot.phase == "grasp") else .007
++            settled = error < tolerance
+ 
+             time_ok = self.ticks >= knot.hold
+             strict = knot.phase in ("grasp", "place", "close", "release", "ring_center")
+             if not endpoint or ((settled or not strict or self.ticks >= knot.hold + 26) and time_ok):
+                 self.cursor += 1
+                 self.ticks = 0
++            elif (not knot.hold and knot.phase in ("grasp", "place")
++                  and getattr(self, "singleton_source_approach", False)
++                  and self.active_part is not None and self.active_part["destination"] == "tray"
++                  and error < 3 * tolerance and np.max(np.abs(delta)) < .001):
++                self.wait_for_settle_sample = True
+         return delta, self.gripper
+ 
+ 
+@@ -1806,7 +1813,7 @@
+             chunk = 1 if self.motion.thin_part and phase in ("grasp", "close") else 4
+             for _ in range(chunk - 1):
+                 next_phase, _ = self._pending()
+-                if next_phase != phase:
++                if next_phase != phase or self.motion.wait_for_settle_sample:
+                     break
+                 actions.append(self._action(obs))
+         elif self.motion.cursor >= len(self.motion.plan):

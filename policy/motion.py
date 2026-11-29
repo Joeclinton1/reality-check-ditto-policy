@@ -197,7 +197,7 @@ def references(part, heading, variant):
                 width = size / 1000.
                 lead = (-.18 if side_plane and points_inward else .38) + (.06, .0, -.07, .13)[variant % 4]
             if standing_tray:
-                lead = -.6
+                lead = part.get("_standing_lead", -.6)
             approach = unit(-UP + lead * unit(axis - UP * axis[2]) + outward_lean)
             closing = unit(np.cross(approach, axis))
         anchor += grip_offset * axis

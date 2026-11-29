@@ -27,6 +27,23 @@ M16_TRAY = {
 }
 
 
+# A lighter transport grip and different pad contact for long flat-washer carries.
+M16_TRAY_LONG = dict(
+    M16_TRAY,
+    offset=(-.00269, .00442),
+    yaw=-55.,
+    tilt=-2.5,
+    tilt_axis="normal",
+    opening=.55,
+    transport=.235,
+    squeeze_steps=5,
+    lift_pause=0,
+    settle=6,
+    raise_release=.025,
+    release=.34,
+)
+
+
 def matches(part, size, destination, support_size=None):
     if not part or part["kind"] != "washer" or part["size"] != size or part["destination"] != destination:
         return False
@@ -153,11 +170,15 @@ def prepare_m16_tray(motion, part, attempt):
     motion.learned_washer = None
     if not matches(part, 16, "tray"):
         return False
-    source = shifted_source(part, M16_TRAY)
-    if not motion.prepare(source, attempt) or not tune_plan(motion, source, M16_TRAY):
-        return False
-    motion.learned_washer = M16_TRAY
-    return True
+    travel = np.linalg.norm(np.asarray(part["source"][:2]) - part["target"][:2])
+    long_carry = attempt == 0 and travel >= .48 and abs(part["axis"][2]) >= .94
+    profiles = (M16_TRAY_LONG, M16_TRAY) if long_carry else (M16_TRAY,)
+    for profile in profiles:
+        source = shifted_source(part, profile)
+        if motion.prepare(source, attempt) and tune_plan(motion, source, profile):
+            motion.learned_washer = profile
+            return True
+    return False
 
 
 
