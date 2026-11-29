@@ -1,0 +1,133 @@
+diff -ruN -x __pycache__ -x '*.pyc' -x '*.orig' candidates/base-260796f/policy/ditto.py agents/washer-bore/cand-v6/policy/ditto.py
+--- candidates/base-260796f/policy/ditto.py	2026-11-29 11:11:49.186688336 +0000
++++ agents/washer-bore/cand-v6/policy/ditto.py	2026-11-29 11:25:46.476019301 +0000
+@@ -471,6 +471,14 @@
+         if (self.flat_tray_analytic and kind == "bolt" and size == 30 and destination == "tray"
+                 and abs(axis_z) < .25 and abs(target_axis_z) < .25):
+             full_replays = ()
++        washer_bore_near_bolt = (
++            (kind, size, destination) == ("washer", 33, "hole") and fixture_seat_size(object_) == 16
++            and any(placed["kind"] == "bolt" and placed["destination"] == "hole"
++                    and displacement(target, centre[:2]) < .12
++                    for placed, centre, _, _ in self.obstacles)
++        )
++        if washer_bore_near_bolt:
++            full_replays = ()
+         for sample in full_replays:
+             donor = sample.get("retry_only", False)
+             retargeted = self.retarget(object_, sample, preserve_contact=donor)
+@@ -516,6 +524,11 @@
+         pick_fastest = self.pace_name in ("ranked", "flow")
+         for variant, angle in search[:12]:
+             original = references(object_, angle, variant)
++            if washer_bore_near_bolt:
++                for knot in original:
++                    if knot.phase == "release":
++                        knot.gripper = .53
++                        knot.hold = 9
+             mirrored = [Waypoint(k.phase, k.position, k.rotation @ np.diag([-1., -1., 1.]),
+                                  k.gripper, k.hold) for k in original]
+             alternatives = sorted([original, mirrored], key=lambda w: np.linalg.norm(
+@@ -728,6 +741,7 @@
+         self.parked_goals = {}
+         self.tray_verified = []
+         self.m20_tray_opening = 0.
++        self.m20_bore_opening = 0.
+         self.tray_scan_goals = []
+         self.tray_scanning = False
+         self.tray_scan_settled = False
+@@ -997,6 +1011,7 @@
+         # Compound moves use the earlier planner outside the tested singleton guard.
+         self.motion.singleton_source_approach = self.expected_goals == 1 and not self.explicit_sequence
+         self.m20_tray_opening = 0.
++        self.m20_bore_opening = 0.
+         self.motion.learned_washer = None
+         check_pad_sweep = ranked_m12(part) and release_option("RC_DITTO_M12_PAD_SWEEP") == "1"
+         if self.attempt == 0:
+@@ -1655,6 +1670,34 @@
+         self.motion.last_delta[:] = 0.
+         self.verify_after = obs["step"] + 12
+ 
++    def _release_slipping_bore_washer(self, obs, phase):
++        if (phase not in ("transfer", "place") or self.seating or not self.closed_checked
++                or not self.motion.learned_washer or not washer_matches(self.part, 20, "hole", 16)):
++            return False
++        opening = float(obs["proprio"]["gripper"])
++        command = self.motion.gripper
++        if phase == "transfer" and opening - command > .050:
++            self.m20_bore_opening = max(self.m20_bore_opening, opening)
++        if (phase != "place" or command < .17 or opening - command < .035
++                or self.m20_bore_opening - opening < .010):
++            return False
++        held = self.motion.held_prediction(self.part, obs)
++        if held is None:
++            return False
++        offset = held[0] - np.asarray(self.part["target"])
++        if np.linalg.norm(offset[:2]) > .009 or not .035 < offset[2] < .080:
++            return False
++        palm, rotation = self.motion.arm.pose(self.motion.target)
++        plan = self.motion.compile([
++            Waypoint("release", palm, rotation, 1., 9),
++            Waypoint("withdraw", palm + [0., 0., .045], rotation, 1.),
++        ])
++        if not plan:
++            return False
++        self.motion.plan = self.motion.plan[:self.motion.cursor] + plan
++        self.motion.ticks = 0
++        return True
++
+     def _action(self, obs):
+         action, grip = self.motion.delta(obs)
+         return {"type": "joint_delta", "values": action.tolist(), "gripper": grip}
+@@ -1751,6 +1794,8 @@
+                         (self.motion.thin_part or self.motion.large_bolt))
+         if inspect_lift and self._check_lifted_grasp(obs):
+             phase, endpoint = self._pending()
++        if self._release_slipping_bore_washer(obs, phase):
++            phase, endpoint = self._pending()
+         if (phase in ("carry", "transfer", "place") and self.part and self.closed_checked and not self.seating
+                 and obs["proprio"]["gripper"] < empty):
+             self._lost_grasp(obs)
+diff -ruN -x __pycache__ -x '*.pyc' -x '*.orig' candidates/base-260796f/policy/vision.py agents/washer-bore/cand-v6/policy/vision.py
+--- candidates/base-260796f/policy/vision.py	2026-11-29 11:11:49.182688302 +0000
++++ agents/washer-bore/cand-v6/policy/vision.py	2026-11-29 11:26:04.492151532 +0000
+@@ -837,9 +837,12 @@
+     slots = role_slots(instruction, clauses) if release_option("RC_DITTO_ORDER_BINDING") == "1" else []
+     scoped_tray_order = (len(slots) >= 2 and slots[0][0] == "washer" and slots[0][1] is not None
+                          and slots[0][2] == "tray" and all(role[2] != "tray" for role in slots[1:]))
+-    if not scoped_tray_order:
++    post_then_tray = (len(slots) == 2 and slots[0][0] == "washer" and slots[0][2] == "bolt"
++                      and slots[1][0] == "nut" and slots[1][1] is not None and slots[1][2] == "tray")
++    scoped_order = scoped_tray_order or post_then_tray
++    if not scoped_order:
+         slots = []
+-    has_guard = scoped_tray_order and context is not None and context.order_guard is True
++    has_guard = scoped_order and context is not None and context.order_guard is True
+     use_fallback = False
+     if context is not None:
+         context.ordered_tray_washer = scoped_tray_order
+@@ -869,7 +872,14 @@
+     targets = (_targets(reference_cameras, reference_before, reference_goal, fixture, board)
+                if board.strip() else [])
+     ordered_tray = [(kind, size) for kind, size, destination, _ in slots if destination == "tray"]
+-    may_add_tray = scoped_tray_order and (context is None or context.order_guard is not False)
++    if post_then_tray:
++        tray_key = ordered_tray[0]
++        targets = [
++            (tray_key if destination == "tray" else keys, destination, local, orientation, score)
++            for keys, destination, local, orientation, score in targets
++            if destination != "tray" or (tray_key in keys if isinstance(keys, list) else tray_key == keys)
++        ]
++    may_add_tray = scoped_order and (context is None or context.order_guard is not False)
+     if may_add_tray and len(ordered_tray) == 1 and not any(target[1] == "tray" for target in targets):
+         key = ordered_tray[0]
+         if key in PARTS:
+@@ -929,7 +939,7 @@
+                 bolt["target"][2] += PARTS[("washer", washer["size"])][0]
+                 bolt["support"] = "washer"
+     proposals = _ordered_proposals(proposals, instruction, fixture)
+-    if not scoped_tray_order:
++    if not scoped_order:
+         return proposals
+     first = slots[0]
+     starts_correctly = bool(proposals and (proposals[0]["kind"], proposals[0]["size"], proposals[0]["destination"])

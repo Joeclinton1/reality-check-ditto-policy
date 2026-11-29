@@ -1,0 +1,223 @@
+diff -ruN -x __pycache__ -x '*.pyc' -x '*.orig' candidates/base-260796f/policy/ditto.py agents/tray-speed/cand-v7/policy/ditto.py
+--- candidates/base-260796f/policy/ditto.py	2026-11-29 11:11:49.186688336 +0000
++++ agents/tray-speed/cand-v7/policy/ditto.py	2026-11-29 12:03:02.312887451 +0000
+@@ -12,6 +12,7 @@
+ from .settings import release_option
+ from .fixture_second_rebranch import prepare as rebranch_matching_fixture_second
+ from .unordered_fixture_route import can_bridge, compress_carry, matching_pair
++from .tray_speed import FLOW_SKIP_PHASES, STANDING_SKIP_PHASES, is_fast_tray_part, is_single_tray_instruction, is_small_tray_part, is_standing_source_bolt, tune_tray_waypoints
+ from .arm import Arm, HOME, TABLE, UP, axis_rotation, blend_rotation, quat_rotation, rotation_error, frame, unit
+ from .tray_goal_recovery import is_tray_sequence, remember_tray_views, rebranch_tray_bolt
+ from .late_recovery import recover_when_idle, remember_goals
+@@ -91,6 +92,9 @@
+         self.active_part = None
+         self.flat_tray_analytic = False
+         self.fixture_speed_pair = False
++        self.fast_tray = False
++        self.fast_tray_standing = False
++        self.fast_tray_small = False
+ 
+     def retarget(self, object_, sample, preserve_contact=False):
+         (source, source_rot), (target, target_rot) = scene_frames(object_)
+@@ -293,6 +297,12 @@
+         return out
+ 
+     def compile(self, waypoints, at_pregrasp=False):
++        if not at_pregrasp and self.fast_tray:
++            tuned = tune_tray_waypoints(self, waypoints, at_pregrasp)
++            if tuned is not waypoints:
++                compiled = self._compile_path(tuned, at_pregrasp)
++                if compiled:
++                    return compiled
+         if not at_pregrasp:
+             from .bore_hand_escape import alternatives
+ 
+@@ -415,6 +425,9 @@
+                 (kind == "bolt" and abs(float(object_["target_axis"][2])) < .20)
+                 or (kind == "washer" and size == 33)):
+             self.pace_name = "flow"
++        self.fast_tray = is_fast_tray_part(self, object_)
++        self.fast_tray_standing = self.fast_tray and is_standing_source_bolt(object_)
++        self.fast_tray_small = self.fast_tray and is_small_tray_part(object_)
+         if kind == "nut" and (
+                 (self.single_nut_tray_flow and destination == "tray" and size in (24, 30))
+                 or (self.single_nut_pocket_flow and destination == "pocket" and size == 24
+@@ -468,8 +481,9 @@
+         else:
+             donors = [sample for sample in same_goal if sample.get("retry_only", False)]
+             full_replays = donors[attempt - 1:attempt + 2]
+-        if (self.flat_tray_analytic and kind == "bolt" and size == 30 and destination == "tray"
+-                and abs(axis_z) < .25 and abs(target_axis_z) < .25):
++        if (self.flat_tray_analytic and destination == "tray" and (
++                (kind == "bolt" and size == 30 and abs(axis_z) < .25 and abs(target_axis_z) < .25)
++                or (kind == "washer" and size == 33))):
+             full_replays = ()
+         for sample in full_replays:
+             donor = sample.get("retry_only", False)
+@@ -616,7 +630,9 @@
+             return self.last_delta, self.gripper
+         q, knot, endpoint = self.plan[self.cursor]
+         if self.pace_name == "flow":
+-            while not endpoint and np.max(np.abs(q - self.target)) < .035:
++            lookahead = .048 if self.fast_tray else .035
++            skip_phases = STANDING_SKIP_PHASES if self.fast_tray_standing else FLOW_SKIP_PHASES
++            while (not endpoint or (self.fast_tray and knot.phase in skip_phases)) and self.cursor + 1 < len(self.plan) and np.max(np.abs(q - self.target)) < lookahead:
+                 self.cursor += 1
+                 q, knot, endpoint = self.plan[self.cursor]
+         self.stage = knot.phase
+@@ -648,6 +664,13 @@
+         if terminal_insert:
+             speed = min(speed, .24)
+         acceleration = .009 if terminal_insert else (.010 if gentle_carry or heavy_carry or knot.phase in ("tip", "ring_center") else .018)
++        if self.fast_tray and knot.phase not in ("ring_center", "tip"):
++            if self.fast_tray_standing and knot.phase in ("carry", "transfer", "place"):
++                speed = max(speed, .40)
++                acceleration = max(acceleration, .018)
++            else:
++                speed = max(speed, .54)
++                acceleration = max(acceleration, .042)
+ 
+         # A slower transfer reduces M12 nut slip under lateral acceleration.
+         if getattr(self, "slow_m12_carry", False) and knot.phase in ("carry", "transfer"):
+@@ -659,10 +682,17 @@
+         self.last_delta = delta
+         if np.max(np.abs(q - self.target)) < (.004 if endpoint else cutoff):
+             error = np.max(np.abs(q - np.asarray(obs["proprio"]["joint_pos"])))
+-            settled = error < (.002 if knot.phase == "place" or (self.thin_part and knot.phase == "grasp") else .007)
++            if self.fast_tray and knot.phase == "place":
++                settled = (error < .006) if self.fast_tray_standing else True
++            elif self.fast_tray and knot.phase == "grasp":
++                settled = error < (.012 if (self.fast_tray_standing or self.fast_tray_small) else .024)
++            else:
++                settled = error < (.002 if knot.phase == "place" or (self.thin_part and knot.phase == "grasp") else .007)
+ 
+             time_ok = self.ticks >= knot.hold
+             strict = knot.phase in ("grasp", "place", "close", "release", "ring_center")
++            if self.fast_tray and ((not self.fast_tray_standing and knot.phase in ("place", "release")) or knot.phase == "release"):
++                strict = False
+             if not endpoint or ((settled or not strict or self.ticks >= knot.hold + 26) and time_ok):
+                 self.cursor += 1
+                 self.ticks = 0
+@@ -769,8 +799,9 @@
+         self.expected_goals = max(self.expected_goals, len(proposals), getattr(self.vision, "expected_goals", 0))
+         simple_single_goal = (self.expected_goals == 1 and not self.explicit_sequence and not re.search(
+             r"\b(?:all|two|three|multiple|several|each)\b", obs["instruction"], re.I))
+-        self.motion.single_tray_flow = simple_single_goal and release_option("RC_DITTO_SINGLE_TRAY_FLOW") == "1"
+-        self.motion.single_nut_tray_flow = simple_single_goal and release_option("RC_DITTO_SINGLE_NUT_TRAY_FLOW") == "1"
++        single_tray_ok = simple_single_goal or is_single_tray_instruction(self.expected_goals, obs["instruction"])
++        self.motion.single_tray_flow = single_tray_ok and release_option("RC_DITTO_SINGLE_TRAY_FLOW") == "1"
++        self.motion.single_nut_tray_flow = single_tray_ok and release_option("RC_DITTO_SINGLE_NUT_TRAY_FLOW") == "1"
+         self.motion.single_nut_pocket_flow = simple_single_goal and release_option("RC_DITTO_SINGLE_NUT_POCKET_FLOW") == "1"
+         self.order_critical = self.expected_goals > 1 and bool(
+             re.search(r"\b(?:then|first|before|after|through)\b", obs["instruction"].lower()))
+diff -ruN -x __pycache__ -x '*.pyc' -x '*.orig' candidates/base-260796f/policy/tray_speed.py agents/tray-speed/cand-v7/policy/tray_speed.py
+--- candidates/base-260796f/policy/tray_speed.py	1970-01-01 00:00:00.000000000 +0000
++++ agents/tray-speed/cand-v7/policy/tray_speed.py	2026-11-29 12:03:02.312887451 +0000
+@@ -0,0 +1,107 @@
++"""Fast, self-contained trajectory and execution tuning for flat single-tray tasks."""
++
++import re
++
++from .arm import TABLE, UP
++from .motion import Waypoint, pad_bottom_offset, part_grasp_width
++
++
++_PICK_AND_PLACE_RE = re.compile(
++    r"\bpick\s+up\b[^;,.]*?\band\s+(?:place|put|drop|set|move|carry)\s+it\b",
++    re.I,
++)
++_SEQ_RE = re.compile(r"\b(?:and|then|first|second|before|after|through|both)\b|[;]", re.I)
++_MULTI_RE = re.compile(r"\b(?:all|two|three|multiple|several|each)\b", re.I)
++
++
++def is_single_tray_instruction(expected_goals, instruction):
++    """Return True for a single-goal instruction, allowing pick up X and place it."""
++    if expected_goals != 1:
++        return False
++    stripped = _PICK_AND_PLACE_RE.sub("", instruction)
++    return not _SEQ_RE.search(stripped) and not _MULTI_RE.search(stripped)
++
++
++def is_fast_tray_part(motion, part):
++    """Return True when part is a flat single-goal tray transfer suitable for fast_tray."""
++    if part is None or part.get("destination") != "tray" or part.get("support"):
++        return False
++    kind = part["kind"]
++    size = int(part["size"])
++    axis_z = abs(float(part.get("axis", UP)[2]))
++    target_axis_z = abs(float(part.get("target_axis", UP)[2]))
++    if motion.single_tray_flow and (
++            (kind == "bolt" and target_axis_z < .20)
++            or (kind == "washer" and size == 33)):
++        return True
++    if motion.single_nut_tray_flow and kind == "nut" and size in (24, 30, 36) and axis_z >= .35:
++        return True
++    return False
++
++
++def is_standing_source_bolt(part):
++    return part is not None and part["kind"] == "bolt" and abs(float(part.get("axis", UP)[2])) > .25
++
++
++def is_small_tray_part(part):
++    return part is not None and int(part.get("size", 30)) <= 20
++
++
++def tune_tray_waypoints(motion, waypoints, at_pregrasp=False):
++    """Pre-open gripper, lower excess transfer height, raise flat drop height, and shorten holds."""
++    if at_pregrasp or not getattr(motion, "fast_tray", False):
++        return waypoints
++    part = motion.active_part
++    if part is None:
++        return waypoints
++    grasp = next((k for k in waypoints if k.phase == "grasp"), None)
++    close = next((k for k in waypoints if k.phase == "close"), None)
++    if grasp is None or close is None:
++        return waypoints
++
++    standing = is_standing_source_bolt(part)
++    width = part_grasp_width(part)
++    preopen = min(1.0, max(0.52, (width + 0.032) / 0.126))
++    floor = float(part.get("source_floor", TABLE))
++    if grasp.position[2] + pad_bottom_offset(grasp.rotation, 0.126 * preopen) < floor + 0.006:
++        preopen = grasp.gripper
++
++    if part["kind"] == "washer" and int(part["size"]) == 33:
++        close_hold = 4
++    elif standing:
++        close_hold = 7
++    else:
++        close_hold = 5
++    if preopen > 0.9:
++        close_hold = min(close.hold, 7)
++
++    release_hold = 2 if standing else 1
++    drop_raise = 0.0 if standing else 0.038
++    max_transfer_z = None if standing else 0.115
++
++    out = []
++    for k in waypoints:
++        pos = k.position.copy()
++        grip = k.gripper
++        hold = k.hold
++        if k.phase in ("approach", "pregrasp", "grasp"):
++            grip = min(grip, preopen)
++            if k.phase == "approach" and not standing:
++                pos[2] = min(pos[2], max(grasp.position[2] + 0.095, 0.090))
++        elif k.phase == "close":
++            hold = min(hold, close_hold)
++        elif k.phase in ("lift", "carry", "transfer"):
++            if max_transfer_z is not None:
++                pos[2] = min(pos[2], max(max_transfer_z, grasp.position[2] + 0.065))
++        elif k.phase in ("place", "release"):
++            pos[2] += drop_raise
++            if k.phase == "release":
++                hold = min(hold, release_hold)
++        elif k.phase == "withdraw":
++            pos[2] += drop_raise
++        out.append(Waypoint(k.phase, pos, k.rotation, grip, hold))
++    return out
++
++
++FLOW_SKIP_PHASES = frozenset(("approach", "lift", "carry", "transfer"))
++STANDING_SKIP_PHASES = frozenset(("approach", "lift", "carry"))

@@ -1,0 +1,196 @@
+diff -ruN -x __pycache__ -x '*.pyc' -x '*.orig' candidates/base-260796f/policy/ditto.py agents/bolt-bore/cand-v2/policy/ditto.py
+--- candidates/base-260796f/policy/ditto.py	2026-11-29 11:11:49.186688336 +0000
++++ agents/bolt-bore/cand-v2/policy/ditto.py	2026-11-29 12:14:03.530034315 +0000
+@@ -751,6 +751,8 @@
+         self.verify_after = None
+         self.staging_target = None
+         self.staged_prior = None
++        self.bolt_stage_check = None
++        self.bolt_stage_images = None
+         self.recovery_center = None
+         self.closed_checked = False
+         self.grasp_visually_checked = False
+@@ -911,6 +913,7 @@
+             staging = dict(part, target=target.tolist(), target_axis=axis.tolist(), destination="stage")
+             if self.motion.prepare(staging, self.attempt):
+                 self.staging_target = target
++                self.bolt_stage_check = (None, None)
+                 length, _, flats = bolt_dimensions(int(part["size"]))
+                 radius_deflection = (flats - int(part["size"]) * .001) / 2.
+                 laid_axis = unit(axis - UP * (radius_deflection / length))
+@@ -1268,6 +1271,8 @@
+                 self.part = min(matches, key=lambda p: self._association_cost(p, self.part))
+         self.staging_target = None
+         self.staged_prior = None
++        self.bolt_stage_check = None
++        self.bolt_stage_images = None
+         if not self._begin(self.part, allow_staging=self.attempt == 1):
+             self.motion.cursor = len(self.motion.plan)
+             self.part = None
+@@ -1469,6 +1474,21 @@
+             return
+         staged = self.staging_target is not None
+         lost = self.recovery_center is not None
++        staged_fit = None
++        if staged and not lost and self.bolt_stage_check is not None:
++            deadline, previous = self.bolt_stage_check
++            if deadline is not None or self.vision.staged_bolt_moving(obs, self.bolt_stage_images, self.staging_target):
++                self.bolt_stage_images = None
++                if deadline is None:
++                    deadline = obs["step"] + 24
++                staged_fit = self.vision.refine_staged_bolt(obs, old, self.staging_target)
++                agreed = (previous is not None and staged_fit is not None
++                          and displacement(np.asarray(previous["source"]), np.asarray(staged_fit["source"])) <= .004
++                          and np.asarray(previous["axis"]) @ np.asarray(staged_fit["axis"]) >= .985)
++                if not agreed and obs["step"] < deadline:
++                    self.bolt_stage_check = (deadline, staged_fit)
++                    self.verify_after = min(obs["step"] + 8, deadline)
++                    return
+         search = self.recovery_center if lost else (self.staging_target if staged else np.asarray(old["source"]))
+         self.verify_after = None
+         previous_stage_prior = self.staged_prior
+@@ -1477,6 +1497,8 @@
+         self.tip_direction = self.tip_before = None
+         self.staging_target = None
+         self.staged_prior = None
++        self.bolt_stage_check = None
++        self.bolt_stage_images = None
+         self.part = None
+         self.seating = False
+         status = None
+@@ -1515,7 +1537,7 @@
+                 self.part = old
+                 return
+         self.tray_scanning = False
+-        fitted_retry = None
++        fitted_retry = staged_fit
+         checking_stack = (release_option("RC_DITTO_STACK_VERIFY") == "1" and old["kind"] == "washer"
+                           and old["size"] in (20, 33) and old["destination"] == "hole"
+                           and any(p.get("support") == "washer" and displacement(
+@@ -1819,6 +1841,9 @@
+         if (phase == "reobserve" and self.motion.cursor >= len(self.motion.plan)
+                 and self.part is not None and getattr(self, "ordered_pocket_scan", None) == obs["episode_id"]):
+             self.verify_after = obs["step"] + len(actions) + 3
++        if self.bolt_stage_check == (None, None) and self.verify_after is not None and self.recovery_center is None:
++            self.bolt_stage_images = {name: obs["images"][name] for name in ("left", "right")
++                                      if name in obs["images"]}
+         self.last_action = first if len(actions) == 1 else {"type": "action_chunk", "actions": actions}
+         return self.last_action
+ 
+diff -ruN -x __pycache__ -x '*.pyc' -x '*.orig' candidates/base-260796f/policy/vision.py agents/bolt-bore/cand-v2/policy/vision.py
+--- candidates/base-260796f/policy/vision.py	2026-11-29 11:11:49.182688302 +0000
++++ agents/bolt-bore/cand-v2/policy/vision.py	2026-11-29 12:14:04.242039911 +0000
+@@ -197,9 +197,10 @@
+     support: str
+     target_axis: np.ndarray
+     accept_placed: bool = False
++    radius: float = .125
+ 
+     def accepts(self, origin, fixture_local, mode):
+-        if np.linalg.norm(origin[:2] - self.centre) > .125:
++        if np.linalg.norm(origin[:2] - self.centre) > self.radius:
+             return False
+         x, y = fixture_local
+         on_deck = -.029 < x < .127 and abs(y) < .117
+@@ -221,7 +222,7 @@
+ 
+ 
+ def _fit_source(key, cameras, detections, fixture, already_used, images, floor=TABLE_Z,
+-                search=None, alternatives=False, pose_hint=None):
++                search=None, alternatives=False, pose_hint=None, bolt_polarity=False):
+     hypotheses = []
+     def contact_terms(params):
+         return [52. * math.sin(params[2] - fixture[2]), 25. * (params[3] - 1.0)]
+@@ -294,12 +295,14 @@
+     if not hypotheses:
+         return [] if alternatives else None
+     hypotheses.sort(key=lambda h: h[0])
+-    candidate_limit = 12 if key[0] == "nut" else (10 if alternatives else 1)
++    candidate_limit = 12 if key[0] == "nut" else (10 if alternatives or bolt_polarity else 1)
+     candidates = []
+     seen = []
+     for score, key, mode, params, blob, primary, others in hypotheses:
+         if any(mode == other_mode and np.linalg.norm(params[:2] - other[:2]) < .004 and
+-               abs(math.sin(params[2] - other[2])) < .13 for other_mode, other in seen):
++               abs(math.sin(params[2] - other[2])) < .13 and
++               (not bolt_polarity or math.cos(params[2] - other[2]) > 0.)
++               for other_mode, other in seen):
+             continue
+         seen.append((mode, params))
+ 
+@@ -328,7 +331,7 @@
+             if tip is not None:
+                 origin[:2] += .80 * (tip - origin[:2])
+         if all(np.linalg.norm(origin[:2] - xyz[:2]) > .033 for xyz in already_used):
+-            if key[0] == "nut":
++            if key[0] == "nut" or bolt_polarity:
+                 errors = []
+                 similarity = []
+                 for name, cam in cameras.items():
+@@ -346,7 +349,7 @@
+                     err = _clipped_support(projected) - observed[2]
+                     errors.append(np.sqrt(np.mean(err ** 2)) / max(10., scale) * 30.)
+                     similarity.append(_silhouette_similarity(projected, observed[4], key))
+-                if not similarity:
++                if not similarity or (bolt_polarity and len(similarity) != 2):
+                     continue
+                 fit = np.mean(errors) + 4. * (1. - np.mean(similarity)) - 5.3 * sum(similarity)
+                 if len(similarity) == 1:
+@@ -967,6 +970,57 @@
+     def infer(self, obs):
+         return _infer(obs, self)
+ 
++    def staged_bolt_moving(self, obs, previous, staging_target):
++        if previous is None or self.initial_images is None or self.episode != obs["episode_id"]:
++            return False
++        region = np.asarray(staging_target) + np.array(
++            [[x, y, z] for x in (-.06, .06) for y in (-.06, .06) for z in (-.015, .07)])
++        for name in ("left", "right"):
++            if name not in previous or name not in obs["images"] or name not in self.cameras:
++                return False
++            before, after = _decode(previous[name]), _decode(obs["images"][name])
++            initial = self.initial_images[name]
++            if before is None or after is None or before.shape != after.shape or initial.shape != after.shape:
++                return False
++            outline = cv2.convexHull(np.round(self.cameras[name].project(region)).astype(np.int32))
++            x, y, w, h = cv2.boundingRect(outline)
++            x0, x1 = max(0, x), min(after.shape[1], x + w)
++            y0, y1 = max(0, y), min(after.shape[0], y + h)
++            if x0 >= x1 or y0 >= y1:
++                return False
++            crop = np.s_[y0:y1, x0:x1]
++            before, after, initial = before[crop], after[crop], initial[crop]
++            mask = np.zeros(after.shape[:2], np.uint8)
++            cv2.fillConvexPoly(mask, outline - np.array([x0, y0], np.int32), 1)
++            foreground = (_source_masks(before, initial) | _source_masks(after, initial)) & mask
++            changed = (cv2.absdiff(before, after).max(axis=2) > 30) & foreground
++            count = cv2.countNonZero(changed)
++            if count < 170 or 3 * count < cv2.countNonZero(foreground):
++                return False
++        return True
++
++    def refine_staged_bolt(self, obs, proposal, staging_target):
++        if self.fixture is None or self.episode != obs["episode_id"]:
++            return None
++        cameras = {name: self.cameras[name] for name in ("left", "right") if name in self.cameras}
++        if len(cameras) != 2:
++            return None
++        current = {name: _decode(obs["images"][name]) for name in cameras}
++        if any(image is None for image in current.values()):
++            return None
++        centre = np.asarray(staging_target[:2])
++        search = _RecoverySearch(centre, np.asarray(proposal["target"]), proposal["destination"],
++                                 "bolt", "table", np.asarray(proposal["target_axis"]), radius=.085)
++        detections = _source_regions(cameras, current, self.initial_images, self.fixture)
++        fit = _fit_source(("bolt", proposal["size"]), cameras, detections, self.fixture, [], current,
++                          search=search, pose_hint="flat", bolt_polarity=True)
++        if fit is None:
++            return None
++        score, _, origin, rotation, pose = fit
++        return dict(proposal, source=origin.tolist(), axis=(-rotation[:, 0]).tolist(),
++                    yaw=math.atan2(rotation[1, 0], rotation[0, 0]), source_rotation=rotation.tolist(),
++                    source_pose=pose, source_floor=TABLE_Z, vision_error=float(score))
++
+     def refine_source(self, obs, proposal):
+         native = self._refine_source_native(obs, proposal)
+         if ((proposal["kind"], proposal["size"], proposal["destination"]) == ("nut", 30, "pocket")
