@@ -968,6 +968,17 @@ class Vision:
         return _infer(obs, self)
 
     def refine_source(self, obs, proposal):
+        native = self._refine_source_native(obs, proposal)
+        if ((proposal["kind"], proposal["size"], proposal["destination"]) == ("nut", 30, "pocket")
+                and abs(proposal["axis"][2]) < .25):
+            from .m30_edge_axis import probe
+
+            estimate = probe(self, obs, proposal)
+            if estimate is not None and estimate["guard"]:
+                return estimate["proposal"]
+        return native
+
+    def _refine_source_native(self, obs, proposal):
         """Update a known part using a closer current wrist observation."""
         if (release_option("RC_DITTO_NUT_POCKET_POSTURE_GUARDED") == "1"
                 and proposal["kind"] == "nut" and proposal["size"] != 12

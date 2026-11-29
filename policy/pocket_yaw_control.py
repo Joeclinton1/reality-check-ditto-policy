@@ -23,7 +23,7 @@ def wider_pocket(part):
     return errors[index] < .005 and tuple(POCKETS)[index] > int(part["size"])
 
 
-def rotate_release(policy, obs, actual_yaw, pivot):
+def rotate_release(policy, obs, actual_yaw, pivot, matching_clock=False):
     motion, part = policy.motion, policy.part
     correction = wrapped(float(part["target_yaw"]) - actual_yaw)
     if abs(correction) < math.radians(8.):
@@ -38,7 +38,7 @@ def rotate_release(policy, obs, actual_yaw, pivot):
     high = start.copy()
     high[2] = carry_height
     angles = [correction]
-    if abs(correction) > math.radians(25.):
+    if abs(correction) > math.radians(25.) or (matching_clock and abs(correction) >= math.radians(17.)):
         angles.append(correction - math.copysign(math.pi / 3., correction))
     for angle in angles:
         turn = axis_rotation(UP, angle)

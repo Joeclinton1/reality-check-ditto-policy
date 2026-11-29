@@ -10,6 +10,8 @@ import numpy as np
 from rc_sdk.policy import Policy
 
 from .settings import release_option
+from .fixture_second_rebranch import prepare as rebranch_matching_fixture_second
+from .unordered_fixture_route import can_bridge, compress_carry, matching_pair
 from .arm import Arm, HOME, TABLE, UP, axis_rotation, blend_rotation, quat_rotation, rotation_error, frame, unit
 from .tray_goal_recovery import is_tray_sequence, remember_tray_views, rebranch_tray_bolt
 from .late_recovery import recover_when_idle, remember_goals
@@ -87,6 +89,8 @@ class Motion:
         self.bolt_insertion = False
         self.obstacles = []
         self.active_part = None
+        self.flat_tray_analytic = False
+        self.fixture_speed_pair = False
 
     def retarget(self, object_, sample, preserve_contact=False):
         (source, source_rot), (target, target_rot) = scene_frames(object_)
@@ -289,6 +293,14 @@ class Motion:
         return out
 
     def compile(self, waypoints, at_pregrasp=False):
+        if self.fixture_speed_pair:
+            shortened = compress_carry(waypoints)
+            improved = self._compile_path(shortened, at_pregrasp, blend_empty=True)
+            if improved:
+                return improved
+        return self._compile_path(waypoints, at_pregrasp)
+
+    def _compile_path(self, waypoints, at_pregrasp=False, blend_empty=False):
         waypoints = self.payload_clearance(waypoints)
         if self.active_part is not None and self.active_part.get("_standing_compact"):
             waypoints = [
@@ -307,7 +319,8 @@ class Motion:
             raise_palm[2] = .135
             last = Waypoint("transit", where, orient, self.gripper)
             safe = Waypoint("transit", raise_palm, orient, 1.)
-            waypoints = [safe, *waypoints]
+            if not blend_empty or not can_bridge(self, last, waypoints[0]):
+                waypoints = [safe, *waypoints]
         for waypoint in waypoints:
             if last is None:
                 via = [waypoint]
@@ -417,6 +430,9 @@ class Motion:
         else:
             donors = [sample for sample in same_goal if sample.get("retry_only", False)]
             full_replays = donors[attempt - 1:attempt + 2]
+        if (self.flat_tray_analytic and kind == "bolt" and size == 30 and destination == "tray"
+                and abs(axis_z) < .25 and abs(target_axis_z) < .25):
+            full_replays = ()
         for sample in full_replays:
             donor = sample.get("retry_only", False)
             retargeted = self.retarget(object_, sample, preserve_contact=donor)
@@ -616,6 +632,9 @@ class DittoPolicy(Policy):
                              pace=release_option("RC_DITTO_PACE_PROFILE", "default"),
                              nut_pace=release_option("RC_DITTO_NUT_PACE_PROFILE"))
         self.vision = Vision()
+        from .bolt_bore_release import BoltBoreRelease
+
+        self.bolt_bore_release = BoltBoreRelease()
         profile_flags = {
             "m20_bore16": "RC_DITTO_M20_BORE_LEARNED",
             "m16_post16": "RC_DITTO_M16_POST_LEARNED",
@@ -644,6 +663,7 @@ class DittoPolicy(Policy):
         self.recovery_goals = []
         self.tray_rebind_views = {}
         self.order_slot = 0
+        self.ordered_source_retry_count = 0
         self.parked_goals = {}
         self.tray_verified = []
         self.m20_tray_opening = 0.
@@ -718,6 +738,13 @@ class DittoPolicy(Policy):
                         displacement(np.asarray(washer["target"][:2]), np.asarray(part["target"][:2])) < .01):
                     proposals.insert(index, proposals.pop(source_index))
                     break
+        if obs["step"] == 0:
+            self.motion.fixture_speed_pair = matching_pair(self, proposals, obs)
+        ordinary_tray = not re.search(
+            r"\b(?:both|two|three|all|each|stand|standing|upright|left|right|front|rear|center|centre|slot|then|before|after)\b",
+            obs["instruction"], re.I)
+        self.motion.flat_tray_analytic = self.expected_goals == 1 and (
+            obs.get("task_id") == "bolt_to_tray" or ordinary_tray)
         remember_goals(self, proposals)
         if release_option("RC_DITTO_TRAY_SOURCE_REBIND") == "1":
             remember_tray_views(self, obs, proposals)
@@ -985,6 +1012,8 @@ class DittoPolicy(Policy):
             prepared = self._stage_nut(part)
         if not prepared and can_stage and not prefer_stage:
             prepared = self._stage_bolt(part)
+        if not prepared and allow_staging:
+            prepared = rebranch_matching_fixture_second(self, part)
         if prepared and check_pad_sweep and not clear_pad_sweep(self.motion, part):
             wide = release_option("RC_DITTO_M12_WIDE")
             alternatives = (wide == "reverse", wide != "reverse")
@@ -1483,6 +1512,11 @@ class DittoPolicy(Policy):
                 self.part = None
 
         if status is None and not staged and not lost and not same:
+            if release_option("RC_DITTO_ORDERED_SOURCE_RETRY") == "1":
+                from .ordered_source_retry import retry_ordered_source
+
+                if retry_ordered_source(self, obs, old):
+                    return
             self._mark_placed(old)
         if self.order_critical and (status is False or staged or lost or bool(same)):
             # Preserve later verified roles while leaving them unavailable.
@@ -1650,6 +1684,13 @@ class DittoPolicy(Policy):
             from .pocket_yaw_control import refine_release
 
             if refine_release(self, obs, contact_phase=False, temporal=True):
+                phase, endpoint = self._pending()
+        if self.bolt_bore_release.apply(self, obs, phase):
+            phase, endpoint = self._pending()
+        if release_option("RC_DITTO_M24_MATCHED_CLOCK") == "1":
+            from .m24_pocket_clock import update as update_m24_clock
+
+            if update_m24_clock(self, obs, phase, endpoint):
                 phase, endpoint = self._pending()
         self.last_step = obs["step"]
         first = self._action(obs)

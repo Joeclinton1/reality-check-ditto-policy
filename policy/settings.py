@@ -1,6 +1,7 @@
 """Settings used by the validated tray recovery release."""
 
 _SETTINGS = {
+    "RC_DITTO_M24_MATCHED_CLOCK": "1",
     "RC_DITTO_CONFIRM_MATCHING_NUT": "1",
     "RC_DITTO_FAR_SIDE_PLAN": "1",
     "RC_DITTO_LATE_ENDGAME": "1",
@@ -21,6 +22,7 @@ _SETTINGS = {
     "RC_DITTO_M20_POST_LEARNED": "1",
     "RC_DITTO_M20_TRAY_RECOVERY": "1",
     "RC_DITTO_NUT_POCKET_POSTURE_GUARDED": "1",
+    "RC_DITTO_ORDERED_SOURCE_RETRY": "1",
     "RC_DITTO_ORDER_BINDING": "1",
     "RC_DITTO_ORDER_M24_RAISED": "1",
     "RC_DITTO_ORDER_M24_RAISED_VETO": "1",
