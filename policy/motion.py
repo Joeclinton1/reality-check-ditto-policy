@@ -120,6 +120,8 @@ def references(part, heading, variant):
     outward_lean = np.array([0., math.copysign(1., source[1]) * float(part.get("_far_side_pull", 0.)), 0.])
     fixture_normal = part.get("_fixture_edge_normal")
     fixture_lean = float(part.get("_fixture_edge_lean", 0.))
+    narrow_edge_nut = (kind == "nut" and size == 30 and destination == "pocket"
+                       and abs(axis[2]) < .35 and part.get("_edge_nut_retry") and variant % 4 == 1)
     if fixture_normal is not None:
         fixture_normal = np.asarray(fixture_normal)
         outward_lean -= fixture_lean * fixture_normal
@@ -234,7 +236,8 @@ def references(part, heading, variant):
             # Pinch the flat faces of the upright nut. This produces a horizontal
             # palm on flattening, so also allow an oblique corner-safe approach.
             facing = normal if normal @ heading_vector >= 0 else -normal
-            approach = unit(-UP - float(part.get("_far_side_grip", .65)) * facing)
+            lean = float(part.get("_far_side_grip", .42 if narrow_edge_nut else .65))
+            approach = unit(-UP - lean * facing)
             closing = unit(np.cross(UP, normal))
             if size == 24 and variant in (0, 2):
                 flats = [math.cos(i * math.pi / 3) * source_frame[:, 0] +
@@ -369,7 +372,8 @@ def references(part, heading, variant):
             gentle = (.13, .064, .155, .098)[variant % 4]
     if kind == "nut" and size <= 20:
         gentle = (.135, .155, .100, .120)[variant % 4] + .0035 * (size - 12)
-    aperture = 1.
+    # Shorten the open pad sweep around the edge of the nut.
+    aperture = .58 if narrow_edge_nut else 1.
     if kind == "washer" and size <= 20 and destination in ("hole", "bolt"):
         aperture = (.33 + .007 * (size - 12), .63, 1., .55)[variant % 4]
     if kind == "nut" and size <= 20:

@@ -530,6 +530,9 @@ class Motion:
             axis = object_["axis"]
             angles.insert(0, math.atan2(-axis[1], -axis[0]))
         variants = variant_order[attempt % 4:] + variant_order[:attempt % 4]
+        if kind == "nut" and size == 30 and destination == "pocket" and abs(axis_z) < .35 and attempt >= 2:
+            object_ = dict(object_, _edge_nut_retry=True)
+            variants = (1,)
         _, current_rotation = self.arm.pose(self.target)
         # Candidate order favors the previous wrist branch and limits the
         # intake cost of unreachable or poorly observed parts.
