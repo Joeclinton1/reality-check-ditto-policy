@@ -6,6 +6,7 @@ import math
 import cv2
 import numpy as np
 
+from .settings import release_option
 from . import vision
 
 
@@ -63,7 +64,14 @@ def register_nut_axis(perception, obs, proposal):
     shift = np.linalg.norm(origin - source)
     if cost > 1.5 or other[0] - cost < 1.0 or shift > .017:
         return None
-    if abs(float(axis @ prior_axis)) > .94:
+    agreement = abs(float(axis @ prior_axis))
+    if agreement > .94:
+        return None
+    if (release_option("RC_DITTO_M20_NUT_AXIS_GUARDED") == "1" and mode == "edge"
+            and abs(float(prior_axis[2])) < .35 and agreement > .25
+            and not proposal.get("_m20_axis_refine_retry")):
+        # Edge fits initialise from each image's two perpendicular silhouette
+        # axes. A confident posture score alone cannot justify a third heading.
         return None
     return dict(proposal, source=origin.tolist(), source_rotation=rotation.tolist(), axis=axis.tolist(),
                 yaw=math.atan2(rotation[1, 0], rotation[0, 0]), source_pose=mode, vision_error=float(cost))

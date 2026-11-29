@@ -287,6 +287,12 @@ class Motion:
 
     def compile(self, waypoints, at_pregrasp=False):
         waypoints = self.payload_clearance(waypoints)
+        if self.active_part is not None and self.active_part.get("_standing_compact"):
+            waypoints = [
+                Waypoint(k.phase, k.position, k.rotation, min(.39, k.gripper), k.hold)
+                if k.phase in ("approach", "pregrasp", "grasp") else k
+                for k in waypoints
+            ]
         q = self.target.copy()
         plan = []
         where, orient = self.arm.pose(self.target)
@@ -363,6 +369,15 @@ class Motion:
         self.pace = PACE_PROFILES[self.pace_name]
         if kind == "nut" and size <= 20 and attempt > 0:
             object_ = dict(object_, _wide_nut_retry=True)
+        if (release_option("RC_DITTO_STANDING_COMPACT") == "1" and kind == "bolt" and size == 16
+                and destination == "tray" and object_["axis"][2] > .90
+                and object_["target_axis"][2] > .90 and "fixture_center" in object_):
+            from .tray_force_placement import fixture_clearance
+            source = np.asarray(object_["source"], dtype=float)
+            fixture = np.asarray(object_["fixture_center"], dtype=float)
+            margin = fixture_clearance(source[None, :], fixture, float(object_["fixture_yaw"]))
+            if .033 < margin < .072:
+                object_ = dict(object_, _standing_compact=True)
         self.active_part = object_
 
         self.slow_m12_carry = kind == "nut" and size == 12 and release_option("RC_DITTO_M12_CARRY") == "slow"
@@ -542,7 +557,11 @@ class Motion:
             speed = min(speed, .035)
         if knot.phase == "tip":
             speed = min(speed, .20)
-        if gentle_carry:
+        short_loaded_time = (
+            knot.phase in ("carry", "transfer") and self.learned_washer
+            and self.learned_washer.get("short_loaded_time", False)
+        )
+        if gentle_carry and not short_loaded_time:
             speed = min(speed, .27)
         if heavy_carry:
             speed = min(speed, .34)
@@ -586,6 +605,7 @@ class DittoPolicy(Policy):
         profile_flags = {
             "m20_bore16": "RC_DITTO_M20_BORE_LEARNED",
             "m16_post16": "RC_DITTO_M16_POST_LEARNED",
+            "m16_long_post16": "RC_DITTO_M16_POST_SETTLED",
             "m20_post16": "RC_DITTO_M20_POST_LEARNED",
         }
         active_profiles = [scope for scope, flag in profile_flags.items() if release_option(flag) == "1"]
@@ -897,8 +917,28 @@ class DittoPolicy(Policy):
                              and washer_matches(part, 20, "hole", 16))
             if minimize_drop:
                 profiles = landing_profiles(profiles)
+            learned_long = (self.scoped_washer_profiles.get("m16_long_post16", ())
+                            if self.expected_goals == 1 and not self.explicit_sequence
+                            and washer_matches(part, 16, "bolt", 16)
+                            and np.linalg.norm(np.asarray(part["source"][:2]) - part["target"][:2]) >= .40
+                            else ())
+            original_profiles = profiles
+            if learned_long:
+                profiles = (*learned_long, *profiles[:3])
+            quicker_post = (
+                release_option("RC_DITTO_WASHER_SHORT_CARRY") == "1"
+                and washer_matches(part, 16, "bolt", 16)
+                and np.linalg.norm(np.asarray(part["source"][:2]) - part["target"][:2]) >= .40
+            )
+            if quicker_post:
+                profiles = tuple(dict(option, parameters=dict(
+                    option["parameters"], carry_speed=.39, short_loaded_time=True))
+                    for option in profiles)
             prepared = prepare_scoped_washer(self.motion, part, self.attempt, profiles,
                                              self.washer_profile_used, self.washer_profile_evidence)
+            if not prepared and learned_long:
+                prepared = prepare_scoped_washer(self.motion, part, self.attempt, original_profiles,
+                                                 self.washer_profile_used, self.washer_profile_evidence)
             if prepared and minimize_drop:
                 release_lead(self.motion, part)
         if not prepared and self.attempt > 0 and self._m20_tray_recovery(part):
@@ -1106,7 +1146,16 @@ class DittoPolicy(Policy):
         self.source_refined = True
         if self.staging_target is not None or not hasattr(self.vision, "refine_source"):
             return
-        fit = self.vision.refine_source(obs, self.part)
+
+        refine_part = self.part
+        if (release_option("RC_DITTO_M20_NUT_AXIS_GUARDED") == "1" and self.attempt > 0
+                and self.part["kind"] == "nut" and int(self.part["size"]) == 20
+                and self.part["destination"] == "pocket"):
+            refine_part = dict(refine_part, _m20_axis_refine_retry=True)
+        fit = self.vision.refine_source(obs, refine_part)
+        if fit is not None:
+            fit.pop("_m20_axis_refine_retry", None)
+
         if fit is None:
             return
         if not self._same_goal(fit, self.part):
