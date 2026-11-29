@@ -1,8 +1,11 @@
 """Bounded rescan of object placements after the active plan has been exhausted."""
 
+
 import numpy as np
 
+from .settings import release_option
 from .motion import Waypoint
+from .tray_goal_recovery import distinct_tray_roles, is_tray_sequence, stable_tray_rebind, verify_tray_bolt
 
 
 def remember_goals(policy, proposals):
@@ -47,16 +50,30 @@ def _obstruction(policy, observed, active):
 def _rescan(policy, obs):
     current = policy._perceive(obs)
     known = list(policy.recovery_goals)
+    prove_tray = release_option("RC_DITTO_TRAY_PROVE_PREDECESSOR") == "1"
+    if prove_tray:
+        known = distinct_tray_roles(policy, obs, known)
     if policy.order_critical and getattr(policy.vision, "order_count", 0):
         known = sorted((p for p in known if p.get("order_slot", -1) >= policy.order_slot),
                        key=lambda p: p["order_slot"])
         if known and known[0]["order_slot"] != policy.order_slot:
             return []
     found = []
+    confirmed_predecessors = 0
     for index, goal in enumerate(known):
         status = policy.vision.placement_status(obs, goal)
+        if (prove_tray and index == 0 and status is not True and goal["destination"] == "tray"
+                and is_tray_sequence(policy, obs, goal)):
+            if goal["kind"] == "bolt":
+                if verify_tray_bolt(policy, obs, goal):
+                    status = True
+            elif goal["kind"] == "washer" and goal["size"] in (16,20,33):
+                if (any(policy._same_skill(goal, p) for p in policy.claimed_goals)
+                        and policy.vision.tray_contains_washer(obs, goal, ()) is not None):
+                    status = True
         if status is True:
             policy._mark_placed(goal)
+            confirmed_predecessors += 1
             continue
         target = np.asarray(goal["target"])
         prior = np.asarray(goal["source"])
@@ -70,6 +87,11 @@ def _rescan(policy, obs):
             if not _obstruction(policy, proposal, goal):
                 options.append(proposal)
         candidate = min(options, key=lambda p: policy._association_cost(p, goal), default=None)
+        if (candidate is None and status is not True and index > 0 and confirmed_predecessors == index
+                and release_option("RC_DITTO_TRAY_SOURCE_REBIND") == "1"):
+            replacement = stable_tray_rebind(policy, obs, goal, current)
+            if replacement is not None and not _obstruction(policy, replacement, goal):
+                candidate = replacement
         if candidate is None and goal["destination"] in ("hole", "pocket") and (status is False or not found):
             candidate = policy.vision.recover(obs, goal)
             if candidate is not None:

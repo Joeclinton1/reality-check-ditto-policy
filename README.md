@@ -4,7 +4,7 @@ This Python policy controls the Reality Check UR12e and Robotiq 2F-140 workcell.
 
 ## Policy and weights
 
-`manifest.json` declares `policy.ditto:DittoPolicy` using the Reality Check schema-v3 class contract. The runtime calls `load()` before serving actions. The policy loads `demonstrations.json` for recorded motion references and `washer_profiles.json` for washer grasp, carry, and release settings. The team generated and tested both libraries offline in the public simulator. The runtime reads them from `RC_WEIGHTS_DIR`, mounted at `/weights` in judging. During an episode it selects and adapts motions using RGB images, the instruction, and robot proprioception. It emits six joint increments and a gripper target, with short action chunks where appropriate. [Weights and model card](https://huggingface.co/jclinton1/reality-check-ditto-weights)
+`manifest.json` declares `policy.ditto:DittoPolicy` using the Reality Check schema-v3 class contract. The runtime calls `load()` before serving actions. The policy loads `demonstrations.json` for recorded motion references, `washer_profiles.json` for washer grasp, carry, and release settings, `post_demos.json` for M20 washer pickup retries, and `m12_tray_demos.json` for M12 washer pickup retries during multi-part tasks. The team generated and tested these libraries offline in the public simulator. The runtime reads them from `RC_WEIGHTS_DIR`, mounted at `/weights` in judging. During an episode it selects and adapts motions using RGB images, the instruction, and robot proprioception. It emits six joint increments and a gripper target, with short action chunks where appropriate. [Weights and model card](https://huggingface.co/jclinton1/reality-check-ditto-weights)
 
 ## Self-test
 
@@ -26,7 +26,7 @@ py -3.11 -m venv .venv
 .venv\Scripts\python.exe -X utf8 scripts/selftest.py --weights ..\reality-check-ditto-weights
 ```
 
-Use the directory containing both downloaded JSON files if your paths differ. The self-test should end with `ALL PASS`.
+Use the directory containing the four downloaded JSON files if your paths differ. The self-test should end with `ALL PASS`.
 
 ## Approach and sources
 

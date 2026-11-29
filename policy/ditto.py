@@ -11,9 +11,12 @@ from rc_sdk.policy import Policy
 
 from .settings import release_option
 from .arm import Arm, HOME, TABLE, UP, axis_rotation, blend_rotation, quat_rotation, rotation_error, frame, unit
+from .tray_goal_recovery import is_tray_sequence, remember_tray_views, rebranch_tray_bolt
 from .late_recovery import recover_when_idle, remember_goals
 from .m12_pickup import applies as ranked_m12, empty_check as check_m12, prepare_ranked, prepare_wide, refresh_source
 from .stack_ring import measure_ring
+from .post_donor import prepare_post_donor
+from .m12_donor import prepare_m12_donor
 from .ring_center import prepare_ring_center
 from .washer_clearance import clear_pad_sweep
 from .bore_corrective import landing_profiles, measure_seat, release_lead, retry_proposal
@@ -594,6 +597,17 @@ class DittoPolicy(Policy):
         from .vision import Vision
 
         folder = Path(os.environ.get("RC_WEIGHTS_DIR") or "/weights")
+        self.post_donors = ()
+        if release_option("RC_DITTO_WASHER_POST_DONOR") == "1":
+            with (folder / "post_demos.json").open(encoding="utf-8") as file:
+                data = json.load(file)
+            self.post_donors = tuple(row for row in data["demonstrations"] if row["placement_verified"])
+        self.m12_donors = ()
+        if release_option("RC_DITTO_M12_LOCAL_DONOR") == "retry":
+            with (folder / "m12_tray_demos.json").open(encoding="utf-8") as file:
+                data = json.load(file)
+            self.m12_donors = tuple(row for row in data["demonstrations"] if row["placement_verified"])
+
         with (folder / "demonstrations.json").open(encoding="utf-8") as file:
             library = json.load(file)
         if library["version"] != 1 or not library["demonstrations"]:
@@ -622,11 +636,13 @@ class DittoPolicy(Policy):
         self.episode_id = episode_id
         self.motion.start()
         self.washer_profile_used = set()
+        self.m12_empty_goal = None
         self.washer_profile_evidence = None
         self.queue = None
         self.part = None
         self.claimed_goals = []
         self.recovery_goals = []
+        self.tray_rebind_views = {}
         self.order_slot = 0
         self.parked_goals = {}
         self.tray_verified = []
@@ -702,6 +718,8 @@ class DittoPolicy(Policy):
                     proposals.insert(index, proposals.pop(source_index))
                     break
         remember_goals(self, proposals)
+        if release_option("RC_DITTO_TRAY_SOURCE_REBIND") == "1":
+            remember_tray_views(self, obs, proposals)
         return proposals
 
     @staticmethod
@@ -900,6 +918,12 @@ class DittoPolicy(Policy):
         edge_nut = (allow_staging and part["kind"] == "nut" and part["destination"] == "pocket" and
                     int(part["size"]) == 24 and abs(part["axis"][2]) < .35)
         prepared = self._stage_bolt(part) if prefer_stage else False
+        if not prepared and self.m12_donors and ranked_m12(part):
+            use_donor = (self.expected_goals > 1 and self.attempt == 1 and self.m12_empty_goal is not None
+                         and self._same_goal(part, self.m12_empty_goal))
+            self.m12_empty_goal = None
+            if use_donor:
+                prepared = prepare_m12_donor(self.motion, part, self.m12_donors)
         if not prepared and ranked_m12(part):
             wide = release_option("RC_DITTO_M12_WIDE")
             if wide in ("forward", "reverse"):
@@ -911,6 +935,10 @@ class DittoPolicy(Policy):
                 prepared = prepare_ranked(self.motion, part, self.attempt)
         if not prepared and release_option('RC_DITTO_M16_TRAY_LEARNED') == '1':
             prepared = prepare_m16_tray(self.motion, part, self.attempt)
+        pickup_retry = self.washer_profile_evidence and self.washer_profile_evidence.get("branch") == "pickup"
+        if (not prepared and self.post_donors and self.attempt == 1 and pickup_retry
+                and self.expected_goals == 1 and not self.explicit_sequence and washer_matches(part, 20, "bolt", 16)):
+            prepared = prepare_post_donor(self.motion, part, self.post_donors)
         if not prepared and self.scoped_washer_profiles:
             profiles = self._washer_profiles(part)
             minimize_drop = (release_option("RC_DITTO_M20_BORE_VERIFIED") == "1"
@@ -950,6 +978,8 @@ class DittoPolicy(Policy):
                 prepare_m20_retry(self.motion, part, self.attempt)
         if not prepared and release_option("RC_DITTO_FAR_SIDE_PLAN") == "1":
             prepared = self._prepare_far_side(part) or self._rebranch_far_side(part)
+        if not prepared and release_option("RC_DITTO_TRAY_EMPTY_REBRANCH") == "1":
+            prepared = rebranch_tray_bolt(self, part)
         if not prepared and edge_nut:
             prepared = self._stage_nut(part)
         if not prepared and can_stage and not prefer_stage:
@@ -1114,6 +1144,10 @@ class DittoPolicy(Policy):
         return ()
 
     def _retry(self, obs):
+        if (self.expected_goals > 1 and self.attempt == 0 and ranked_m12(self.part)
+                and release_option("RC_DITTO_M12_LOCAL_DONOR") == "retry"):
+            self.m12_empty_goal = self.part
+
         if self._washer_profiles(self.part):
             self.washer_profile_evidence = grip_evidence(self.vision, self.motion, self.part, obs, "retry")
         wide = release_option("RC_DITTO_M12_WIDE")
@@ -1325,7 +1359,10 @@ class DittoPolicy(Policy):
             status = ring_verdict
         elif not staged and (not lost or revalidate_loss) and hasattr(self.vision, "placement_status"):
             status = self.vision.placement_status(obs, old)
-        if revalidate_loss and lost and status is not True:
+        extra_tray_check = (release_option("RC_DITTO_TRAY_PROVE_PREDECESSOR") == "1"
+                            and not staged and old["kind"] == "washer" and old["size"] in (16,20,33)
+                            and (lost or self.motion.released) and is_tray_sequence(self, obs, old))
+        if (revalidate_loss and lost or extra_tray_check) and status is not True:
             contained = self.vision.tray_contains_washer(obs, old, self.tray_verified)
             if contained is None and self.tray_scanning:
                 contained = detect_washer_in_tray(obs, self.vision.fixture, old, self.tray_verified)

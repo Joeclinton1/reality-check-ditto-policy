@@ -969,6 +969,17 @@ class Vision:
 
     def refine_source(self, obs, proposal):
         """Update a known part using a closer current wrist observation."""
+        if (release_option("RC_DITTO_M12_POCKET_POSTURE") == "1" and proposal["kind"] == "nut"
+                and int(proposal["size"]) == 12 and proposal["destination"] == "pocket"):
+            from .nut_axis_registration import register_nut_axis
+
+            estimate = register_nut_axis(self, obs, proposal)
+            if estimate is not None:
+                before = abs(float(proposal["axis"][2]))
+                after = abs(float(estimate["axis"][2]))
+                if max(before, after) > .93 and min(before, after) < .20:
+                    return estimate
+
         if (release_option("RC_DITTO_M20_NUT_AXIS") == "1" and proposal["kind"] == "nut"
                 and int(proposal["size"]) == 20 and proposal["destination"] == "pocket"):
             from .nut_axis_registration import register_nut_axis
