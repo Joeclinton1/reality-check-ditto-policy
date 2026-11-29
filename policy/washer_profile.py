@@ -161,6 +161,11 @@ def empty_gate(motion, part, obs, phase, threshold):
     clearance = float(obs["proprio"]["ee_pos"][2] - part["source"][2])
     if motion.stage in ("close", *LOADED, "aligned"):
         threshold = float(motion.gripper) + .0015
+        if (motion.learned_washer is M16_TRAY_LONG and phase in ("carry", "transfer")
+                and motion.stage in ("carry", "transfer")):
+            # The unloaded jaw settles slightly below its command. During a long traverse,
+            # an opening still at the command is insufficient evidence to drop the washer.
+            threshold = float(motion.gripper) - .0015
     check = clearance >= .170 and phase in LOADED
     return threshold, check
 
