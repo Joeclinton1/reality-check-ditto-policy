@@ -118,6 +118,11 @@ def references(part, heading, variant):
     placed_anchor = target.copy()
     heading_vector = along(heading)
     outward_lean = np.array([0., math.copysign(1., source[1]) * float(part.get("_far_side_pull", 0.)), 0.])
+    fixture_normal = part.get("_fixture_edge_normal")
+    fixture_lean = float(part.get("_fixture_edge_lean", 0.))
+    if fixture_normal is not None:
+        fixture_normal = np.asarray(fixture_normal)
+        outward_lean -= fixture_lean * fixture_normal
     if kind == "bolt":
         standing_tray = destination == "tray" and target_frame[2, 2] > .85
         length, head, flats = bolt_dimensions(size)
@@ -153,6 +158,8 @@ def references(part, heading, variant):
                     edge_heading = math.atan2(source[1] * 1.6, source[0] - .30)
                     if abs(source[1]) > .38:
                         edge_heading = math.copysign(math.pi / 2, source[1])
+                    if fixture_normal is not None:
+                        edge_heading = math.atan2(-fixture_normal[1], -fixture_normal[0])
                     offset = (0., .35, -.35, .7)[variant % 4]
                     approach = unit(along(edge_heading + offset) + .10 * UP)
                     grip_offset = half * (.62 if variant in (0, 1) else .47)
@@ -275,7 +282,12 @@ def references(part, heading, variant):
         if size <= 20 and destination in ("hole", "bolt"):
             angle = (0., .29, -.35, .61)[variant % 4]
             closing = axis_rotation(UP, angle) @ closing
-        grasp_rotation = frame(-UP, closing)
+        approach = -UP
+        if fixture_normal is not None:
+            closing = heading_vector
+            approach = unit(approach - fixture_lean * fixture_normal)
+            closing = unit(closing - approach * float(approach @ closing))
+        grasp_rotation = frame(approach, closing)
         reach = finger_reach(width) - (.005 if size <= 20 else .0025)
         turn = np.eye(3)
     grasp = anchor - reach * grasp_rotation[:, 2]

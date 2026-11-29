@@ -293,6 +293,16 @@ class Motion:
         return out
 
     def compile(self, waypoints, at_pregrasp=False):
+        if not at_pregrasp:
+            from .bore_hand_escape import alternatives
+
+            escape = alternatives(self.active_part, waypoints)
+            if escape is not None:
+                for candidate in escape:
+                    compiled = self._compile_path(candidate, at_pregrasp, blend_empty=self.fixture_speed_pair)
+                    if compiled:
+                        return compiled
+                return None
         if self.fixture_speed_pair:
             shortened = compress_carry(waypoints)
             improved = self._compile_path(shortened, at_pregrasp, blend_empty=True)
@@ -301,6 +311,29 @@ class Motion:
         return self._compile_path(waypoints, at_pregrasp)
 
     def _compile_path(self, waypoints, at_pregrasp=False, blend_empty=False):
+
+        self.fixture_hand_rejected = False
+        plan = self._compile_fixture_checked(waypoints, at_pregrasp, blend_empty=blend_empty)
+        if plan is not None or at_pregrasp or not self.fixture_hand_rejected:
+            return plan
+        from .hand_fixture_preflight import narrow_opening
+
+        compact = narrow_opening(part_grasp_width(self.active_part))
+        precontact = ("approach", "pregrasp", "grasp")
+        if not any(k.phase in precontact and k.gripper > compact + .028 for k in waypoints):
+            return None
+        changed = [Waypoint(k.phase, k.position, k.rotation, min(compact, k.gripper), k.hold)
+                   if k.phase in precontact else k for k in waypoints]
+        return self._compile_fixture_checked(changed, at_pregrasp, blend_empty=blend_empty)
+
+    def _compile_fixture_checked(self, waypoints, at_pregrasp=False, blend_empty=False):
+        guard = None
+        if (release_option("RC_DITTO_FIXTURE_HAND_PREFLIGHT") == "1"
+                and getattr(self, "singleton_source_approach", False)):
+            from .hand_fixture_preflight import source_guard
+
+            guard = source_guard(self.active_part)
+        commanded_aperture = self.gripper
         waypoints = self.payload_clearance(waypoints)
         if self.active_part is not None and self.active_part.get("_standing_compact"):
             waypoints = [
@@ -342,6 +375,11 @@ class Motion:
                     mid = q + (new_q - q) * (index / sweep)
                     if self.arm.clearance(mid) < .004 or self.arm.camera_clearance() < .007:
                         return None
+                if guard is not None and knot.phase in ("approach", "pregrasp", "grasp", "close"):
+                    if not guard.safe_segment(self.arm, q, new_q, commanded_aperture, knot.gripper):
+                        self.fixture_hand_rejected = True
+                        return None
+                commanded_aperture = knot.gripper
                 plan.append((new_q, knot, i == len(via) - 1))
                 q = new_q
             last = waypoint
@@ -494,6 +532,29 @@ class Motion:
                 break
         if ranked:
             candidate = min(ranked, key=self.path_steps)
+        if (candidate is None and not at_pregrasp
+                and getattr(self, "singleton_source_approach", False)):
+            from .hand_fixture_preflight import source_guard
+
+            guard = source_guard(object_)
+            if guard is not None:
+                outside = guard.nearest_edge(object_["source"])
+                tangent = math.atan2(outside[1], outside[0]) + math.pi / 2
+                options = []
+                for lean in (.17, .32):
+                    geometry = dict(object_, _fixture_edge_normal=outside.tolist(), _fixture_edge_lean=lean)
+                    for delta in (0., .23, -.23, math.pi):
+                        angle = tangent + delta
+                        for variant in variants[:2]:
+                            path = references(geometry, angle, variant)
+                            first = [guard.clearance(k.position, k.rotation, k.gripper) for k in path
+                                     if k.phase in ("pregrasp", "grasp")]
+                            if first:
+                                options.append((min(first), path))
+                for _, path in sorted(options, key=lambda item: item[0], reverse=True)[:6]:
+                    candidate = self.compile(path, at_pregrasp)
+                    if candidate is not None:
+                        break
         self.plan = candidate or []
         self.reference_kind = "analytical" if candidate else "none"
         self.cursor = 0
@@ -801,7 +862,7 @@ class DittoPolicy(Policy):
             self.queue.append(proposal)
             known.append(proposal)
 
-    def _refresh_queue(self, observed):
+    def _refresh_queue(self, observed, obs):
         available = list(observed)
         for index, planned in enumerate(self.queue or []):
             matching = [p for p in available if self._same_goal(p, planned)]
@@ -812,6 +873,15 @@ class DittoPolicy(Policy):
                     and planned["size"] == 16 and planned.get("support") == "washer"
                     and displacement(np.asarray(match["source"]), np.asarray(planned["source"])) > .028):
                 continue
+            if (planned["kind"] == "bolt" and planned["size"] == 16 and planned["destination"] == "hole"
+                    and planned["axis"][2] < .20 and match["axis"][2] < .20
+                    and np.asarray(planned["axis"]) @ np.asarray(match["axis"]) < -.80
+                    and .012 < displacement(np.asarray(match["source"]), np.asarray(planned["source"])) < .045):
+                from .bolt_source_continuity import remains_at_source
+
+                if remains_at_source(self.vision, obs, planned):
+                    available.remove(match)
+                    continue
             if self._association_cost(match, planned) < .085:
                 available.remove(match)
                 self.queue[index] = match
@@ -924,6 +994,8 @@ class DittoPolicy(Policy):
         return False
 
     def _begin(self, part, allow_staging=True):
+        # Compound moves use the earlier planner outside the tested singleton guard.
+        self.motion.singleton_source_approach = self.expected_goals == 1 and not self.explicit_sequence
         self.m20_tray_opening = 0.
         self.motion.learned_washer = None
         check_pad_sweep = ranked_m12(part) and release_option("RC_DITTO_M12_PAD_SWEEP") == "1"
@@ -1189,7 +1261,7 @@ class DittoPolicy(Policy):
             self.part = None
             return
         if self.attempt == 2:
-            observed = self._refresh_queue(self._perceive(obs))
+            observed = self._refresh_queue(self._perceive(obs), obs)
             matches = [p for p in observed if self._same_goal(p, self.part) and
                        displacement(np.asarray(p["source"]), np.asarray(self.part["source"])) < .085]
             if matches:
@@ -1362,8 +1434,36 @@ class DittoPolicy(Policy):
         self.attempt = previous_attempt
         return False
 
+    def _try_m24_proud_reseat(self, obs, part):
+        if (not part or (part["kind"], part["size"], part["destination"]) != ("nut", 24, "pocket")
+                or int(part.get("target_size", part["size"])) != 24
+                or not self.motion.released or self.seating or self.staging_target is not None
+                or self.recovery_center is not None or self.attempt < 1 or obs["step"] > 795
+                or any(self._same_goal(part, goal) for goal in self.reseat_goals)):
+            return False
+        from .m24_height_stereo import probe
+        observed = probe(self.vision, obs, part)
+        if observed is None:
+            return False
+        joint, views = observed["joint"], observed["views"]
+        centre = np.asarray(joint["xyz_mm"])
+        if (joint["score"] < .43 or joint["raised_margin"] < .10
+                or np.linalg.norm(centre[:2]) > 2.5 or not 4. <= centre[2] <= 8.
+                or not 25 <= joint["yaw_deg"] <= 35
+                or any(v["score"] < .39 or v["raised_margin"] < .025
+                       or not 4. <= v["xyz_mm"][2] <= 8. for v in views)
+                or abs(views[0]["xyz_mm"][2] - views[1]["xyz_mm"][2]) > 2.1):
+            return False
+        if self._reseat_nut(part, raised=True):
+            self.m24_proud_reseat = observed
+            self.verify_after = None
+            return True
+        return False
+
     def _verify_previous(self, obs):
         old = self.part
+        if self._try_m24_proud_reseat(obs, old):
+            return
         if (release_option("RC_DITTO_M20_BORE_VERIFIED") == "1"
                 and self._verify_bore_seat(obs, old)):
             return
@@ -1464,7 +1564,7 @@ class DittoPolicy(Policy):
             self._mark_placed(old)
             return
 
-        observed = self._refresh_queue(self._perceive(obs))
+        observed = self._refresh_queue(self._perceive(obs), obs)
         self._remember_new_goals(observed, old)
         if status is True:
             self._mark_placed(old)
@@ -1512,6 +1612,10 @@ class DittoPolicy(Policy):
                 self.part = None
 
         if status is None and not staged and not lost and not same:
+            from .ordered_pocket_recheck import retry_raised_first_pocket
+
+            if retry_raised_first_pocket(self, obs, old):
+                return
             if release_option("RC_DITTO_ORDERED_SOURCE_RETRY") == "1":
                 from .ordered_source_retry import retry_ordered_source
 
@@ -1711,6 +1815,9 @@ class DittoPolicy(Policy):
             wait = 4 if self.order_critical else (0 if self.queue else 8)
             self.verify_after = obs["step"] + len(actions) + wait
         if phase == "tray_scan" and self.motion.cursor >= len(self.motion.plan) and self.tray_scanning:
+            self.verify_after = obs["step"] + len(actions) + 3
+        if (phase == "reobserve" and self.motion.cursor >= len(self.motion.plan)
+                and self.part is not None and getattr(self, "ordered_pocket_scan", None) == obs["episode_id"]):
             self.verify_after = obs["step"] + len(actions) + 3
         self.last_action = first if len(actions) == 1 else {"type": "action_chunk", "actions": actions}
         return self.last_action
