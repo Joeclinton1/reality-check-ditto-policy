@@ -828,7 +828,7 @@ def _infer(obs, context):
         return []
     detections = _source_regions(cameras, current, goal, fixture)
     _, clauses = _placement_clauses(instruction)
-    slots = role_slots(instruction, clauses) if os.environ.get("RC_DITTO_ORDER_BINDING", "1") == "1" else []
+    slots = role_slots(instruction, clauses) if os.environ.get("RC_DITTO_ORDER_BINDING") == "1" else []
     scoped_tray_order = (len(slots) >= 2 and slots[0][0] == "washer" and slots[0][1] is not None
                          and slots[0][2] == "tray" and all(role[2] != "tray" for role in slots[1:]))
     if not scoped_tray_order:

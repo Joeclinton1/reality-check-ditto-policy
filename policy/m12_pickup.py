@@ -11,6 +11,7 @@ PROFILES = {
     "search_7": (-.002727415441552819, -.0025899830582314562, 0., 0., .82, .103),
     "search_83": (.0015047673164845453, .0013063651795863162, 0., 3.5, .64, .124),
     "search_49": (-.0017919057471620376, .0022981401292145967, -.0016, 0., .36, .103),
+    "search_269": (-.0037829799740388744, .00012113360932312044, -.0009, 0., .82, .148),
     "wide_73": (-.003450881345605722, .0012763241908881626, .0009, 3., .64, .137),
     "wide_157": (-.004418788859814155, .003658066256508839, .0009, 6., .64, .079),
 }
@@ -108,18 +109,19 @@ def refresh_source(vision, obs, part):
     return fitted
 
 
-def prepare_wide(motion, part, attempt, reverse=False):
+def prepare_wide(motion, part, attempt, reverse=False, compound_retry=False):
     """Prepare two distinct rim contacts, using the ordinary collision checks."""
     if not applies(part):
         return False
     ordering = ("wide_157", "wide_73") if reverse else ("wide_73", "wide_157")
-    profile = ordering[int(attempt > 0)]
+    distinct_retry = compound_retry and attempt > 0
+    profile = "search_269" if distinct_retry else ordering[int(attempt > 0)]
     contact = offset_source(part, profile)
     if not motion.prepare(contact, attempt):
         return False
     if not _prepare(motion, contact, profile):
         return False
-    motion.precise_release = True
+    motion.precise_release = not distinct_retry
     return True
 
 
