@@ -969,6 +969,23 @@ class Vision:
 
     def refine_source(self, obs, proposal):
         """Update a known part using a closer current wrist observation."""
+        if (release_option("RC_DITTO_NUT_POCKET_POSTURE_GUARDED") == "1"
+                and proposal["kind"] == "nut" and proposal["size"] != 12
+                and proposal["destination"] == "pocket"):
+            from .motion import fixture_seat_size
+            from .nut_axis_registration import register_nut_axis
+
+            estimate = register_nut_axis(self, obs, proposal)
+            if estimate is not None:
+                before, after = abs(float(proposal["axis"][2])), abs(float(estimate["axis"][2]))
+                shift = np.linalg.norm(np.asarray(estimate["source"][:2]) - proposal["source"][:2])
+                # A flat silhouette can match nearby geometry. Require close
+                # lateral agreement before replacing an edge estimate with it.
+                matching = fixture_seat_size(proposal) == proposal["size"]
+                agreement = after < .20 or (not matching and shift < .009)
+                if agreement and max(before, after) > .93 and min(before, after) < .20:
+                    return estimate
+
         if (release_option("RC_DITTO_M12_POCKET_POSTURE") == "1" and proposal["kind"] == "nut"
                 and int(proposal["size"]) == 12 and proposal["destination"] == "pocket"):
             from .nut_axis_registration import register_nut_axis

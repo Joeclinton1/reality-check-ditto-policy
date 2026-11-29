@@ -1,9 +1,9 @@
 """Bounded rescan of object placements after the active plan has been exhausted."""
 
-
 import numpy as np
 
 from .settings import release_option
+
 from .motion import Waypoint
 from .tray_goal_recovery import distinct_tray_roles, is_tray_sequence, stable_tray_rebind, verify_tray_bolt
 
@@ -128,6 +128,10 @@ def recover_when_idle(policy, obs):
     if policy.late_observing:
         policy.late_observing = False
         policy.queue = _rescan(policy, obs)
+        if policy.late_extra_rounds and policy.queue:
+            available = 1200 - obs["step"]
+            if available < 160 + 110 * (len(policy.queue) - 1):
+                policy.queue = []
         policy.late_idle = None
         return
     if policy.queue or policy.part is not None or not policy.recovery_goals:
@@ -136,7 +140,18 @@ def recover_when_idle(policy, obs):
     step = obs["step"]
     if policy.late_idle is None:
         policy.late_idle = step
-    if step - policy.late_idle < 32 or step >= 780 or policy.late_recovery_round >= 2:
+    if step - policy.late_idle < 32:
+        return
+    if step >= 780:
+        if (release_option("RC_DITTO_LATE_ENDGAME") != "1"
+                or not 800 <= step <= 980 or policy.late_extra_rounds >= 2
+                or policy.expected_goals < 2 or policy.motion.gripper < .74
+                or float(obs["proprio"]["gripper"]) < .74):
+            return
+        if max(abs(v) for v in obs["proprio"]["joint_vel"]) > .045:
+            return
+        policy.late_extra_rounds += 1
+    elif policy.late_recovery_round >= 2:
         return
     policy.late_recovery_round += 1
     policy.late_observing = _safe_view(policy)

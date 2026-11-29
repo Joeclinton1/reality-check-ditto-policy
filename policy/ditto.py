@@ -659,6 +659,7 @@ class DittoPolicy(Policy):
         self.late_idle = None
         self.late_observing = False
         self.late_recovery_round = 0
+        self.late_extra_rounds = 0
         self.tip_direction = self.tip_before = None
         self.expected_goals = 0
         self.explicit_sequence = False
