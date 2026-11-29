@@ -142,7 +142,7 @@ def jitter_proposal(part, rng, translation_mm, axis_degrees):
 
 def collect(env, seed, attempt, verbose=False, refine=False, translation_mm=0., axis_degrees=0.,
             perturbation=0, pace="default", diagnostics=None):
-    env._obs = lambda: None
+    env.render = False
     env._capture_episode_goal = lambda *args: None
     env.reset(seed)
     controller = Motion(pace=pace)

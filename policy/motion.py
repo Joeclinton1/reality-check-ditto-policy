@@ -92,6 +92,22 @@ def scene_frames(part):
     return (source, source_frame), (target, target_frame)
 
 
+def fixture_seat_size(part):
+    center = part.get("fixture_center")
+    if center is None:
+        return int(part["size"])
+    yaw = float(part.get("fixture_yaw", -math.pi / 2))
+    difference = np.asarray(part["target"][:2]) - np.asarray(center[:2])
+    lateral = -math.sin(yaw) * difference[0] + math.cos(yaw) * difference[1]
+    if part["destination"] == "hole":
+        seats = ((16, .0035), (24, .086), (30, -.0825))
+    elif part["destination"] == "pocket":
+        seats = ((24, -.0825), (30, .0775), (36, -.005))
+    else:
+        return int(part["size"])
+    return min(seats, key=lambda pair: abs(pair[1] - lateral))[0]
+
+
 def references(part, heading, variant):
     """Analytical demonstrator used to collect the trajectory library."""
     kind, destination, size = part["kind"], part["destination"], int(part["size"])
@@ -152,6 +168,26 @@ def references(part, heading, variant):
             closing = unit(np.cross(approach, axis)) if abs(float(approach @ axis)) < .95 else heading_vector
         else:
             lead = [0.42, .65, .20, 0.][variant % 4] if destination == "hole" else 0.
+            if destination == "hole" and size >= 24 and variant in (0, 2):
+                # A shaft hold near the center of mass reduces torque during
+                # rotation. The head grasp remains available as the first try.
+                grip_offset = -.011 if size == 30 else -.008
+                width = size / 1000.
+            side_plane = source[1] < -.46 or source[1] > .36
+            points_inward = -math.copysign(1., source[1]) * axis[1] > .1
+            if destination == "hole" and side_plane and points_inward:
+                # Near a side plane, a head grip and a large fore-aft tilt
+                # can put the flange out of bounds. Reach the exposed shank
+                # from above on the inboard side.
+                to_inboard = -math.copysign(1., source[1])
+                grip_offset = math.copysign(min(.020, .42 * half), to_inboard * axis[1])
+                width = size / 1000.
+                lead = (.04, -.15, .13, 0.)[variant % 4]
+            cross_fit = destination == "hole" and fixture_seat_size(part) != size
+            if cross_fit and size == 24 and part.get("placed_neighbor", False):
+                grip_offset = -.009
+                width = size / 1000.
+                lead = (-.18 if side_plane and points_inward else .38) + (.06, .0, -.07, .13)[variant % 4]
             if standing_tray:
                 lead = -.6
             approach = unit(-UP + lead * unit(axis - UP * axis[2]))
@@ -192,6 +228,12 @@ def references(part, heading, variant):
             facing = normal if normal @ heading_vector >= 0 else -normal
             approach = unit(-UP - .65 * facing)
             closing = unit(np.cross(UP, normal))
+            if size == 24 and variant in (0, 2):
+                flats = [math.cos(i * math.pi / 3) * source_frame[:, 0] +
+                         math.sin(i * math.pi / 3) * source_frame[:, 1] for i in range(3)]
+                flats.sort(key=lambda value: abs(value[2]))
+                closing = unit(flats[0 if variant == 0 else 1])
+                approach = unit(approach - closing * float(approach @ closing))
             grasp_rotation = frame(approach, closing)
             flat_choices = []
             for i in range(6):
@@ -208,7 +250,15 @@ def references(part, heading, variant):
             approach = -UP
             yaw = float(part.get("yaw", 0.))
             choices = [yaw + i * math.pi / 3 for i in range(6)]
+            if size <= 20:
+                travel = placed_anchor - anchor
+                travel[2] = 0.
+                if np.linalg.norm(travel) > .025:
+                    heading_vector = unit(travel)
             closing = min((along(a) for a in choices), key=lambda v: np.linalg.norm(v - heading_vector))
+            if size <= 20:
+                shift = (0., math.pi / 6, -math.pi / 7., math.pi / 3.)[variant % 4]
+                closing = axis_rotation(UP, shift) @ closing
             difference = (float(part.get("target_yaw", 0.)) - yaw + math.pi / 6) % (math.pi / 3) - math.pi / 6
             turn = axis_rotation(UP, difference)
         grasp_rotation = frame(approach, closing)
@@ -217,7 +267,11 @@ def references(part, heading, variant):
         width = {12: .024, 16: .030, 20: .037, 33: .060}.get(size, .060)
         transport = placed_anchor - anchor
         transport[2] = 0.
-        closing = unit(transport) if size <= 20 and np.linalg.norm(transport) > .03 else heading_vector
+        precise = size <= 20 or destination in ("hole", "bolt")
+        closing = unit(transport) if precise and np.linalg.norm(transport) > .03 else heading_vector
+        if size <= 20 and destination in ("hole", "bolt"):
+            angle = (0., .29, -.35, .61)[variant % 4]
+            closing = axis_rotation(UP, angle) @ closing
         grasp_rotation = frame(-UP, closing)
         reach = finger_reach(width) - (.005 if size <= 20 else .0025)
         turn = np.eye(3)
@@ -226,7 +280,13 @@ def references(part, heading, variant):
     # than the fully-open (shorter) pads, sets the lower stop.
     lowest = (finger_reach(width) * grasp_rotation[2, 2] -
               abs(grasp_rotation[2, 0]) * .0135 - abs(grasp_rotation[2, 1]) * (width / 2 + .006))
-    pad_clearance = -.0024 if kind == "washer" and size <= 20 else .0006
+    pad_clearance = .0006
+    if kind == "washer" and size <= 20:
+        pad_clearance = -.0024
+        if destination in ("hole", "bolt"):
+            pad_clearance = (-.0024, -.0012, -.0039, -.0005)[variant % 4]
+    if kind == "nut" and size <= 20:
+        pad_clearance = (.0011, .0023, -.0004, .0040)[variant % 4]
     source_floor = float(part.get("source_floor", TABLE))
     grasp[2] = max(grasp[2], source_floor + pad_clearance - lowest)
     takeoff = grasp.copy()
@@ -237,13 +297,17 @@ def references(part, heading, variant):
         placed_anchor = target.copy()
     place = placed_anchor + turn @ (grasp - anchor)
     if destination == "stage":
-        release_gap = .12 if axis[2] > .92 else .035
+        release_gap = .12 if kind == "bolt" and axis[2] > .92 else .035
     elif destination == "tray":
         release_gap = .045 if kind == "bolt" and abs(axis[2]) > .75 else .018
     elif kind == "washer":
-        release_gap = .007 if destination == "bolt" else (.011 if size <= 20 else .005)
+        if size <= 20:
+            release_gap = (.007, .006, .012, .004)[variant % 4] if destination == "bolt" else (
+                .011, .006, .016, .009)[variant % 4]
+        else:
+            release_gap = .007 if destination == "bolt" else .005
     elif destination == "pocket":
-        release_gap = .002
+        release_gap = .017 if kind == "nut" and abs(axis[2]) < .35 else .002
     else:
         release_gap = .030 if abs(axis[2]) > .75 else .027
     if destination in ("hole", "pocket"):
@@ -269,20 +333,38 @@ def references(part, heading, variant):
     approach_high[2] = max(approach_high[2], .135)
 
     withdraw = place.copy()
+    withdrawal = []
+    horizontal_release = np.linalg.norm(place_rotation[:2, 2]) > .4
+    if horizontal_release and ((destination == "hole" and kind == "bolt") or destination == "pocket"):
+        # Pull the open jaws away from the shaft before lifting past the
+        # wider head, which otherwise catches on the retreating jaw edge.
+        away = place - (.042 if kind == "bolt" else .033) * place_rotation[:, 2]
+        withdrawal.append(Waypoint("separate", away, place_rotation, 1.))
+        withdraw = away.copy()
     withdraw[2] += .063
-    if destination == "hole" and np.linalg.norm(place_rotation[:2, 2]) > .4:
-        withdraw -= .030 * place_rotation[:, 2]
-    gentle = .13 if kind == "washer" and size <= 20 else 0.
+    withdrawal.append(Waypoint("withdraw", withdraw, place_rotation, 1.))
+    gentle = 0.
+    if kind == "washer" and (size <= 20 or destination in ("hole", "bolt")):
+        gentle = .13 if size <= 20 else .18
+        if size <= 20 and destination in ("hole", "bolt"):
+            gentle = (.13, .064, .155, .098)[variant % 4]
+    if kind == "nut" and size <= 20:
+        gentle = (.135, .155, .100, .120)[variant % 4] + .0035 * (size - 12)
+    aperture = 1.
+    if kind == "washer" and size <= 20 and destination in ("hole", "bolt"):
+        aperture = (.33 + .007 * (size - 12), .63, 1., .55)[variant % 4]
+    if kind == "nut" and size <= 20:
+        aperture = (.25, .28, .27, .25)[variant % 4] + .004 * (size - 12)
     return [
-        Waypoint("approach", approach_high, grasp_rotation, 1.),
-        Waypoint("pregrasp", before_grasp, grasp_rotation, 1.),
-        Waypoint("grasp", grasp, grasp_rotation, 1.),
+        Waypoint("approach", approach_high, grasp_rotation, aperture),
+        Waypoint("pregrasp", before_grasp, grasp_rotation, aperture),
+        Waypoint("grasp", grasp, grasp_rotation, aperture),
         Waypoint("close", grasp, grasp_rotation, gentle, 9),
         Waypoint("lift", takeoff, grasp_rotation, gentle),
         Waypoint("transfer", above, place_rotation, gentle),
         Waypoint("place", place, place_rotation, gentle),
-        Waypoint("release", place, place_rotation, 1., 5),
-        Waypoint("withdraw", withdraw, place_rotation, 1.),
+        Waypoint("release", place, place_rotation, 1., 8 if kind == "bolt" and destination == "hole" else 5),
+        *withdrawal,
     ]
 
 

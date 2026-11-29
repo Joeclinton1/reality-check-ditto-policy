@@ -11,7 +11,7 @@ from scipy.spatial.transform import Rotation
 
 from .vision_geometry import (BORES, PARTS, POCKETS, SHAPES, SUPPORT_DIRS,
                               TABLE_Z, TRAY, cyan, estimate_geometry,
-                              transform_fixture, yaw_rotation, _clipped_support)
+                              transform_fixture, wrist_camera, yaw_rotation, _clipped_support)
 
 
 def _decode(encoded):
@@ -191,6 +191,7 @@ class _RecoverySearch:
     centre: np.ndarray
     target: np.ndarray
     destination: str
+    kind: str
     support: str
     target_axis: np.ndarray
 
@@ -207,10 +208,10 @@ class _RecoverySearch:
         if self.support == "table" and (on_deck or in_tray):
             return False
         if self.destination == "tray" and in_tray:
-            return self.target_axis[2] > .75 and mode != "standing"
+            return self.kind == "bolt" and self.target_axis[2] > .75 and mode != "standing"
         tolerance = .005 if self.destination == "pocket" else .007
-        already_seated = (np.linalg.norm(origin[:2] - self.target[:2]) < tolerance
-                          and abs(origin[2] - self.target[2]) < .006)
+        near_axis = np.linalg.norm(origin[:2] - self.target[:2]) < tolerance
+        already_seated = near_axis and (self.destination == "pocket" or abs(origin[2] - self.target[2]) < .006)
         return not already_seated
 
 
@@ -315,6 +316,10 @@ def _fit_source(key, cameras, detections, fixture, already_used, images, floor=T
         local = (origin[:2] - fixture[:2]) @ yaw_rotation(fixture[2])[:2, :2]
         if search is not None and not search.accepts(origin, local, mode):
             continue
+        if mode == "standing" and search is None and floor == TABLE_Z:
+            tip = _shaft_tip(key[1], origin[:2], cameras, images)
+            if tip is not None:
+                origin[:2] += .80 * (tip - origin[:2])
         if all(np.linalg.norm(origin[:2] - xyz[:2]) > .033 for xyz in already_used):
             if key[0] == "nut":
                 errors = []
@@ -372,6 +377,7 @@ def _seat_score(cameras, masks, fixture, local, radius):
 _TRAY_WORDS = r"\b(?:in|into|to|onto|inside) (?:the |a )?tray\b"
 _SEAT_WORDS = r"\b(?:holes?|bores?|pockets?)\b"
 _KIND_WORDS = r"\b(?:bolt|nut|washer)s?\b"
+_ANCHOR_WORDS = r"\b(?:(?:standing|upright) bolt|shank|bolt head|(?:on|over|onto|around) (?:the |a )?(?:m\d+ )?bolt)\b"
 
 
 def _placement_clauses(instruction):
@@ -384,7 +390,7 @@ def _placement_clauses(instruction):
     clauses = []
     for segment in re.split(r"[,.] +|\b(?:then|before|after(?: that)?)\b", text):
         left, join, right = segment.partition(" and ")
-        destination = _TRAY_WORDS + "|" + _SEAT_WORDS
+        destination = _TRAY_WORDS + "|" + _SEAT_WORDS + "|" + _ANCHOR_WORDS
         distinct = re.search(destination, left) and re.search(destination, right)
         explicit = re.match(r"\s*(?:put|seat|place|insert|position|stand|move|drop|carry|set)\b", right)
         if join and (distinct or explicit):
@@ -423,11 +429,13 @@ def _named_seats(clauses):
     return seats
 
 
-def _seat_keys(kind, destination, seat, named):
+def _seat_keys(kind, destination, seat, named, declared):
     seats = named.get((kind, destination))
     if seats is not None and seat not in seats:
         return []
     sizes = seats.get(seat, set()) if seats else set()
+    if not sizes and len(declared.get(kind, set())) == 1:
+        sizes = declared[kind]
     if kind != "washer":
         if not sizes:
             return [(kind, seat)]
@@ -447,6 +455,7 @@ def _targets(cameras, current, goal, fixture, instruction):
     tray_kinds = _clause_kinds(clauses, _TRAY_WORDS, selector)
     seat_kinds = _clause_kinds(clauses, _SEAT_WORDS, selector)
     named = _named_seats(clauses)
+    declared = _named_sizes([clause for clause in clauses if re.search(_SEAT_WORDS, clause)])
     stack = bool(re.search(r"\bthrough (?:the washer|it|its)\b", text))
     if stack and "washer" in selector and "bolt" in selector:
         seat_kinds = list({*seat_kinds, "washer", "bolt"})
@@ -457,7 +466,7 @@ def _targets(cameras, current, goal, fixture, instruction):
                       for size, (x, y, _) in POCKETS.items()]
             best = max(score for _, score in scores)
             for size, score in scores:
-                keys = _seat_keys("nut", "pocket", size, named)
+                keys = _seat_keys("nut", "pocket", size, named, declared)
                 if keys and score > max(1.7, 0. if named.get(("nut", "pocket")) else best * .28):
                     x, y, floor = POCKETS[size]
                     key = keys[0]
@@ -472,8 +481,8 @@ def _targets(cameras, current, goal, fixture, instruction):
                 if score < max(1.3, 0. if known else best * .32):
                     continue
                 x, y, radius = BORES[size]
-                washer_keys = _seat_keys("washer", "hole", size, named) if "washer" in seat_kinds else []
-                bolt_keys = _seat_keys("bolt", "hole", size, named) if "bolt" in seat_kinds else []
+                washer_keys = _seat_keys("washer", "hole", size, named, declared) if "washer" in seat_kinds else []
+                bolt_keys = _seat_keys("bolt", "hole", size, named, declared) if "bolt" in seat_kinds else []
                 if washer_keys:
                     targets.append((washer_keys, "hole", (x, y, .115), yaw_rotation(fixture[2]), score))
                 if bolt_keys:
@@ -575,59 +584,82 @@ def _tray_goal_hypotheses(camera, mask, fixture, kinds, clauses):
     return max(layout, key=lambda x: x[0], default=(0., []))[1]
 
 
-def _standing_anchor(support_size, centre, cameras, images):
-    """Fit the unchanged shaft above the added washer ring."""
-    key = ("bolt", support_size)
-    length, _, head = PARTS[key]
-    rotation = Rotation.from_euler("y", math.pi / 2).as_matrix()
-    shaft = SHAPES[key][12:].copy()
-    # Ignore the bearing face next to the head. Use the exposed cylinder
-    # and tip, whose projection is independent of the bolt's roll.
-    shaft[12:, 0] -= length * .19
-    points = shaft @ rotation.T
-    centre = np.array([*centre, TABLE_Z + (length + head) / 2])
-    evidence = []
-    for name, camera in cameras.items():
-        uv = camera.project(points + centre)
-        if ((uv.min(axis=0) < [-22, -22]).any() or (uv.max(axis=0) > [661, 381]).any()):
+def _shaft_tip(support_size, xy, cameras, images):
+    """Refine the anchor using the bright end face of the exposed shank."""
+    length, _, head = PARTS[("bolt", support_size)]
+    centre = np.array([*xy, TABLE_Z + length + head])
+    radius = support_size / 2000.
+    angles = np.arange(24) * math.tau / 24
+    unit = np.column_stack([np.cos(angles), np.sin(angles), np.zeros(24)])
+    offsets = np.concatenate([unit * radius * fraction for fraction in (.35, .70, 1.02, 1.20)])
+    moves = np.array([[x, y, 0.] for x in np.arange(-.012, .0121, .0015)
+                       for y in np.arange(-.012, .0121, .0015)])
+    best = None
+    for name in ("wrist", "right", "left"):
+        if name not in cameras:
+            continue
+        camera = cameras[name]
+        direction = camera.position - centre
+        if direction[2] / np.linalg.norm(direction) < .42:
+            continue
+        pixels = camera.project(centre + moves[:, None] + offsets).astype(np.float32)
+        screen = np.all((pixels >= 1.) & (pixels <= [638., 358.]), axis=(1, 2))
+        if not np.any(screen):
             continue
         gray = cv2.cvtColor(images[name], cv2.COLOR_BGR2GRAY)
-        smooth = cv2.GaussianBlur(gray, (3, 3), .75)
-        edges = cv2.Canny(smooth, 17., 42.)
-        distances = cv2.distanceTransform(255 - edges, cv2.DIST_L2, cv2.DIST_MASK_PRECISE)
-        hull = cv2.convexHull(uv.astype(np.float32), returnPoints=False).ravel()
-        samples = []
-        for a, b in zip(hull, np.roll(hull, -1)):
-            if shaft[a, 0] == shaft[b, 0] and shaft[a, 0] > shaft[:, 0].min():
-                continue
-            fractions = np.linspace(.05, .95, max(2, int(np.linalg.norm(uv[a] - uv[b]) / 1.5)))[:, None]
-            samples.extend((1 - fractions) * points[a] + fractions * points[b])
-        if len(samples) > 8:
-            evidence.append((camera, np.asarray(samples), distances))
+        rgb = cv2.remap(gray, pixels[:, :, 0], pixels[:, :, 1], cv2.INTER_LINEAR).astype(np.float32)
+        inner = np.mean(rgb[:, :48], axis=1)
+        outer = np.mean(rgb[:, 48:], axis=1)
+        contrast = inner - outer
+        merit = contrast - 720. * np.linalg.norm(moves[:, :2], axis=1)
+        index = np.argmax(np.where(screen, merit, -np.inf))
+        if contrast[index] > 21. and inner[index] > 95.:
+            option = (float(merit[index]) + (7. if name == "wrist" else 0.), centre[:2] + moves[index, :2])
+            if best is None or option[0] > best[0]:
+                best = option
+    return None if best is None else best[1]
+
+
+def _standing_anchor(support_size, centre, cameras, images):
+    """Fit the unchanged standing bolt from its grey outline."""
+    key = ("bolt", support_size)
+    start = np.array([*centre, 0., 1.])
+    _, _, model = _part_pose(key, start, "standing")
+    evidence = []
+    for name, camera in cameras.items():
+        uv = camera.project(model)
+        if (uv.max(axis=0) < [4, 4]).any() or (uv.min(axis=0) > [636, 356]).any():
+            continue
+        x0, y0 = np.maximum([0, 0], np.floor(uv.min(axis=0)).astype(int) - 22)
+        x1, y1 = np.minimum([640, 360], np.ceil(uv.max(axis=0)).astype(int) + 23)
+        image = images[name]
+        keep = np.zeros(image.shape[:2], np.uint8)
+        keep[y0:y1, x0:x1] = 1
+        blue, green, red = cv2.split(image.astype(np.int16))
+        gray = (blue > 78) & (green > 70) & (red > 65) & (abs(blue - red) < 33) & (abs(blue - green) < 20)
+        clean = cv2.morphologyEx(gray.astype(np.uint8) & keep, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+        blobs = _blobs(clean, keep)
+        match = _blob_match(camera, model, blobs)
+        if match is not None and match[0] < 19.:
+            evidence.append((camera, match[1]))
     if not evidence:
         return None
 
-    def fit_cost(move):
-        xyz = centre + [move[0], move[1], 0.]
-        errors = []
-        for camera, samples, distances in evidence:
-            uv = camera.project(samples + xyz).astype(np.float32)
-            valid = np.all((uv >= 0) & (uv <= [639, 359]), axis=1)
-            if np.count_nonzero(valid) < len(uv) * .35:
-                continue
-            uv = uv[valid]
-            residual = cv2.remap(distances, uv[:, 0, None], uv[:, 1, None], cv2.INTER_LINEAR)
-            errors.append(float(np.mean(np.minimum(residual, 5.) ** 2)))
-        score = float(np.mean(errors)) if errors else 25.
-        return score + 500. * float(move @ move)
+    def residual(params):
+        _, _, shape = _part_pose(key, (*params, 1.), "standing")
+        return np.concatenate([_clipped_support(camera.project(shape)) - blob[2]
+                               for camera, blob in evidence])
 
-    grid = [np.array([x, y]) for x in (-.02, -.01, 0., .01, .02) for y in (-.02, -.01, 0., .01, .02)]
-    start = min(grid, key=fit_cost)
-    result = minimize(fit_cost, start, method="Powell", bounds=[(-.027, .027)] * 2,
-                      options={"maxiter": 8, "xtol": .0005})
-    if result.fun > 5.4:
+    first = start[:3]
+    limits = np.array([.037, .037, math.pi / 6])
+    fit = least_squares(residual, first, bounds=(first - limits, first + limits),
+                       loss="soft_l1", f_scale=2.5, max_nfev=30)
+    origin, _, shape = _part_pose(key, (*fit.x, 1.), "standing")
+    similarities = [_silhouette_similarity(camera.project(shape), blob[4], key) for camera, blob in evidence]
+    if max(similarities) < .50:
         return None
-    return centre[:2] + result.x, float(result.fun)
+    error = float(np.sqrt(np.mean(residual(fit.x) ** 2)))
+    return origin[:2], error - 7. * float(np.mean(similarities)) + (2. if len(evidence) < 2 else 0.)
 
 
 def _on_bolt_proposals(cameras, current, goal, fixture, detections, instruction):
@@ -651,19 +683,24 @@ def _on_bolt_proposals(cameras, current, goal, fixture, detections, instruction)
             if tgt is None:
                 continue
             anchor = _standing_anchor(support_size, tgt[2][:2], cameras, current)
-            score = src[0] + tgt[0]
+            quality = src[0] + tgt[0]
+            if quality > 8.:
+                continue
             if anchor is None:
-                cost_penalty = 4.
+                rank = quality
             else:
                 xy, residual = anchor
-                tgt[2][:2] = xy
-                cost_penalty = 1.45 * residual
-            hypotheses.append((score + cost_penalty, key, src, tgt, support_size))
+                move = np.linalg.norm(xy - tgt[2][:2])
+                fraction = 1. if move > .008 else (.45 if tgt[0] < -2. else .72)
+                tgt[2][:2] += fraction * (xy - tgt[2][:2])
+                tip = _shaft_tip(support_size, xy, cameras, current)
+                if tip is not None:
+                    tgt[2][:2] = tip
+                rank = src[0] + .55 * tgt[0] + 2.45 * residual
+            hypotheses.append((anchor is None, rank, key, src, tgt, support_size))
     if not hypotheses:
         return []
-    quality, key, src, tgt, support_size = min(hypotheses, key=lambda candidate: candidate[0])
-    if quality > 8.:
-        return []
+    _, quality, key, src, tgt, support_size = min(hypotheses, key=lambda candidate: candidate[:2])
     return [{"kind": "washer", "size": key[1], "destination": "bolt",
              "source": src[2].tolist(), "target": tgt[2].tolist(), "axis": [0., 0., 1.],
              "target_axis": [0., 0., 1.], "yaw": 0., "target_yaw": 0.,
@@ -688,6 +725,8 @@ def _ordered_proposals(proposals, instruction, fixture):
         kinds = {hit.group().rstrip("s") for hit in re.finditer(_KIND_WORDS, clause)}
         if re.search(_TRAY_WORDS, clause):
             dest = {"tray"}
+        elif re.search(_ANCHOR_WORDS, clause) and not re.search(_SEAT_WORDS, clause):
+            dest = {"bolt"}
         elif re.search(r"\bpockets?\b", clause):
             dest = {"pocket"}
         elif re.search(r"\b(?:holes?|bores?|through)\b", clause):
@@ -771,18 +810,23 @@ def _infer(obs, context):
     else:
         cameras, fixture = estimate_geometry(current, obs["proprio"])
         if context is not None:
+            if context.episode != obs.get("episode_id"):
+                context.expected_goals = 0
             context.cameras, context.fixture = cameras, fixture
+            context.initial_images, context.goal_images = current, goal
             context.episode = obs.get("episode_id")
     if fixture is None:
         return []
     detections = _source_regions(cameras, current, goal, fixture)
     _, clauses = _placement_clauses(instruction)
     support = [clause for clause in clauses if "washer" in clause and
-               re.search(r"\b(?:(?:standing|upright) bolt|shank|bolt head)\b", clause)
+               re.search(_ANCHOR_WORDS, clause)
                and not re.search(_SEAT_WORDS + "|" + _TRAY_WORDS, clause)]
     proposals = _on_bolt_proposals(cameras, current, goal, fixture, detections, " ".join(support)) if support else []
     board = " and ".join(clause for clause in clauses if clause not in support)
     targets = _targets(cameras, current, goal, fixture, board) if board.strip() else []
+    if context is not None:
+        context.expected_goals = max(context.expected_goals, len(targets) + len(support))
     source_options = {}
     reserved = [np.asarray(p["source"]) for p in proposals]
     alternatives = len(targets) + len(reserved) > 1
@@ -846,9 +890,201 @@ class Vision:
         self.cameras = None
         self.fixture = None
         self.episode = None
+        self.expected_goals = 0
+        self.initial_images = None
+        self.goal_images = None
 
     def infer(self, obs):
         return _infer(obs, self)
+
+    def refine_source(self, obs, proposal):
+        """Update a known part using a closer current wrist observation."""
+        key = proposal["kind"], proposal["size"]
+        if key[0] == "bolt" and proposal.get("source_pose") != "flat":
+            return None
+        source = np.asarray(proposal["source"], dtype=float)
+        rotation = np.asarray(proposal["source_rotation"], dtype=float)
+        model = SHAPES[key]
+        camera = wrist_camera(obs["proprio"])
+        projected = camera.project(model @ rotation.T + source)
+        if (projected.min(axis=0) < [5, 5]).any() or (projected.max(axis=0) > [634, 354]).any():
+            return None
+        if np.min(np.ptp(projected, axis=0)) < 14.:
+            return None
+        image = _decode(obs["images"]["wrist"])
+        if image is None:
+            return None
+        x0, y0 = np.maximum([0, 0], np.floor(projected.min(axis=0)).astype(int) - 14)
+        x1, y1 = np.minimum([640, 360], np.ceil(projected.max(axis=0)).astype(int) + 15)
+        keep = np.zeros(image.shape[:2], np.uint8)
+        keep[y0:y1, x0:x1] = 1
+        blue, green, red = cv2.split(image.astype(np.int16))
+        neutral = (abs(blue - red) < 35) & (abs(blue - green) < 23) & (red > 48)
+        profile = np.max(projected @ SUPPORT_DIRS, axis=0)
+        trials = []
+        for value in (66, 80, 95, 112, 128):
+            mask = (neutral & (blue > value) & (green > value - 10)).astype(np.uint8) & keep
+            if key[0] == "washer":
+                mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((2, 2), np.uint8), anchor=(0, 0))
+            else:
+                mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+            for blob in _blobs(mask, keep):
+                error = np.sqrt(np.mean((profile - blob[2]) ** 2))
+                if error < 13 and _silhouette_similarity(projected, blob[4], key) > .42:
+                    trials.append((error, blob))
+        if not trials:
+            return None
+        trials.sort(key=lambda item: item[0])
+
+        def shape(params):
+            corrected = yaw_rotation(params[2]) @ rotation
+            shifted = source + [params[0], params[1], 0.]
+            return corrected, shifted, camera.project(model @ corrected.T + shifted)
+
+        fits = []
+        for error, blob in trials[:3]:
+            def residual(params):
+                _, _, pixels = shape(params)
+                return np.r_[_clipped_support(pixels) - blob[2], 1.5 * params[2]]
+
+            angles = (-.30, 0., .30) if key[0] == "nut" else (0.,)
+            for angle in angles:
+                fit = least_squares(residual, [0., 0., angle],
+                                   bounds=([-.015, -.015, -.53], [.015, .015, .53]),
+                                   loss="soft_l1", f_scale=1.5, max_nfev=22)
+                corrected, shifted, pixels = shape(fit.x)
+                similarity = _silhouette_similarity(pixels, blob[4], key)
+                refined_error = np.sqrt(np.mean(residual(fit.x) ** 2))
+                if similarity > .68 and refined_error < 4.5 and error - refined_error > .3:
+                    rank = refined_error + 4. * (1. - similarity)
+                    fits.append((rank, shifted, corrected))
+        if not fits:
+            return None
+        score, position, rotation = min(fits, key=lambda item: item[0])
+        axis = -rotation[:, 0] if key[0] == "bolt" else rotation[:, 2]
+        return dict(proposal, source=position.tolist(), source_rotation=rotation.tolist(),
+                    axis=axis.tolist(), yaw=math.atan2(rotation[1, 0], rotation[0, 0]),
+                    vision_error=float(score))
+
+    def grasp_status(self, obs, proposal, expected_pos, expected_rotation):
+        """Check a lifted grasp using static before/after camera evidence."""
+        if self.fixture is None or obs.get("episode_id") != self.episode:
+            return None
+        key = proposal["kind"], proposal["size"]
+        source = np.asarray(proposal["source"])
+        centre = np.asarray(expected_pos)
+        orientation = np.asarray(expected_rotation)
+        if np.linalg.norm(centre - source) < .065:
+            return None
+        model = SHAPES[key]
+        source_shape = model @ np.asarray(proposal["source_rotation"]).T + source
+        held_shape = model @ orientation.T + centre
+        unchanged, vacated, held = [], [], []
+        for name, camera in self.cameras.items():
+            if name == "wrist":
+                continue
+            initial = self.initial_images[name]
+            goal = self.goal_images[name]
+            current = _decode(obs["images"][name])
+            if current is None:
+                continue
+            source_px = camera.project(source_shape)
+            held_px = camera.project(held_shape)
+            shape_mask = np.zeros(initial.shape[:2], np.uint8)
+            cv2.fillConvexPoly(shape_mask, cv2.convexHull(np.round(source_px).astype(np.int32)), 1)
+            source_pixels = shape_mask.astype(bool) & _source_masks(initial, goal).astype(bool)
+            if np.count_nonzero(source_pixels) >= 25:
+                before = initial[source_pixels].astype(np.int16)
+                empty = goal[source_pixels].astype(np.int16)
+                after = current[source_pixels].astype(np.int16)
+                initial_error = np.mean(abs(after - before), axis=1)
+                empty_error = np.mean(abs(after - empty), axis=1)
+                unchanged.append(float(np.mean((initial_error < 22.) & (initial_error < .52 * empty_error))))
+                vacated.append(float(np.mean((empty_error < 33.) & (empty_error < .65 * initial_error))))
+
+            x0, y0 = np.maximum([0, 0], np.floor(held_px.min(axis=0)).astype(int) - 10)
+            x1, y1 = np.minimum([640, 360], np.ceil(held_px.max(axis=0)).astype(int) + 11)
+            if x1 <= x0 or y1 <= y0:
+                continue
+            keep = np.zeros(initial.shape[:2], np.uint8)
+            keep[y0:y1, x0:x1] = 1
+            blue, green, red = cv2.split(current.astype(np.int16))
+            gray = (blue > 70) & (green > 65) & (red > 58) & (abs(blue - red) < 35)
+            blobs = _blobs(_source_masks(current, initial), keep & gray.astype(np.uint8))
+            candidate = _blob_match(camera, held_shape, blobs)
+            if candidate is not None and candidate[0] < 10.:
+                held.append(_silhouette_similarity(held_px, candidate[1][4], key))
+        if len(unchanged) == 2 and min(unchanged) > .83 and max(held, default=0.) < .38:
+            return False
+        if vacated and min(vacated) > .61:
+            if len(held) == 2 and min(held) > .45:
+                return True
+            if key[0] in ("nut", "washer"):
+                aperture = self.refine_held_wrist(obs, proposal, centre, orientation)
+                if aperture is not None:
+                    return True
+        return None
+
+    def placement_status(self, obs, proposal):
+        """Return a status only when static RGB provides strong seat evidence."""
+        if self.fixture is None or obs.get("episode_id") != self.episode:
+            return None
+        kind, size = proposal["kind"], proposal["size"]
+        key = kind, size
+        target = np.asarray(proposal["target"])
+        rotation = np.asarray(proposal["target_rotation"])
+        destination = proposal["destination"]
+        model = SHAPES[key]
+        if kind == "bolt" and destination == "hole":
+            model = model[:12]
+        shape = model @ rotation.T + target
+        arrived = []
+        absent = []
+        for name, camera in self.cameras.items():
+            if name == "wrist":
+                continue
+            goal = self.goal_images[name]
+            initial = self.initial_images[name]
+            current = _decode(obs["images"][name])
+            if current is None:
+                continue
+            points = camera.project(shape)
+            mask = np.zeros(goal.shape[:2], np.uint8)
+            hull = cv2.convexHull(np.round(points).astype(np.int32))
+            cv2.fillConvexPoly(mask, hull, 1)
+            if kind == "washer":
+                inner = {12: .013, 16: .017, 20: .021, 33: .034}[size]
+                angle = np.arange(24) * math.tau / 24
+                radius = inner * .52
+                top = PARTS[key][0] / 2
+                xy = np.column_stack([radius * np.cos(angle), radius * np.sin(angle), np.full(24, top)])
+                opening = camera.project(xy @ rotation.T + target)
+                cv2.fillConvexPoly(mask, cv2.convexHull(np.round(opening).astype(np.int32)), 0)
+            expected_change = _goal_mask(initial, goal) if destination != "bolt" else _source_masks(goal, initial)
+            inside = mask.astype(bool) & expected_change.astype(bool)
+            count = np.count_nonzero(inside)
+            if count < 20:
+                continue
+            before = initial[inside].astype(np.float32)
+            desired = goal[inside].astype(np.float32)
+            after = current[inside].astype(np.float32)
+            goal_error = np.mean(abs(after - desired), axis=1)
+            initial_error = np.mean(abs(after - before), axis=1)
+            arrived.append((count, float(np.mean((goal_error < 41.) & (goal_error < .72 * initial_error)))))
+            absent.append((count, float(np.mean((initial_error < 28.) & (initial_error < .55 * goal_error)))))
+        if not arrived:
+            return None
+        changed = np.average([v for _, v in arrived], weights=[n for n, _ in arrived])
+        unchanged = np.average([v for _, v in absent], weights=[n for n, _ in absent])
+        count = sum(n for n, _ in arrived)
+        if count >= 28 and changed > .82 and unchanged < .12:
+            return True
+        if count >= 40 and unchanged > .79 and changed < .11:
+            if destination == "tray" and not (kind == "bolt" and proposal["target_axis"][2] > .75):
+                # A free tray placement can differ from the illustrated pose.
+                return None
+            return False
+        return None
 
     def recover(self, obs, proposal, drop_center=None):
         """Reacquire a dropped part near the seat or last observed release point."""
@@ -862,19 +1098,23 @@ class Vision:
         current = {name: _decode(obs["images"][name]) for name in cameras}
         goal = {name: _decode(obs["goal"][name]) for name in cameras}
         detections = _source_regions(cameras, current, goal, fixture, height=.21)
+        deck_detections = _source_regions(cameras, current, self.initial_images, fixture, height=.21)
         key = (proposal["kind"], proposal["size"])
         target = np.asarray(proposal["target"])
         centre = target[:2] if drop_center is None else np.asarray(drop_center)[:2]
         target_axis = np.asarray(proposal["target_axis"])
         floors = [("deck", TABLE_Z + .115)]
+        if destination == "pocket":
+            floors.extend([("deck", TABLE_Z + .109), ("deck", TABLE_Z + .104)])
         if drop_center is not None:
             floors.extend([("table", TABLE_Z), ("tray", TABLE_Z + .004)])
         candidates = []
         for support, floor in floors:
-            search = _RecoverySearch(centre, target, destination, support, target_axis)
-            fit = _fit_source(key, cameras, detections, fixture, [], current, floor, search=search)
+            search = _RecoverySearch(centre, target, destination, key[0], support, target_axis)
+            observed = deck_detections if support == "deck" else detections
+            fit = _fit_source(key, cameras, observed, fixture, [], current, floor, search=search)
             if fit is not None and fit[0] < 1.8:
-                candidates.append((fit, floor))
+                candidates.append((fit, TABLE_Z + .115 if support == "deck" else floor))
         if not candidates:
             return None
         (score, _, origin, rotation, pose), floor = min(candidates, key=lambda item: item[0][0])
@@ -885,10 +1125,83 @@ class Vision:
                     source_rotation=rotation.tolist(), source_pose=pose,
                     source_floor=floor, vision_error=float(score))
 
+    def refine_held_wrist(self, obs, proposal, expected_pos, expected_rotation):
+        """Center a held ring from the base-colored opening visible between jaws."""
+        kind, size = proposal["kind"], proposal["size"]
+        if kind not in ("nut", "washer"):
+            return None
+        camera = wrist_camera(obs["proprio"])
+        position = np.asarray(expected_pos, dtype=float)
+        rotation = np.asarray(expected_rotation, dtype=float)
+        thickness = PARTS[(kind, size)][0]
+        radius = .00046 * size if kind == "nut" else {12: .0063, 16: .0082, 20: .0103, 33: .0166}[size]
+        angles = np.arange(28) * math.tau / 28
+        xy = radius * np.column_stack([np.cos(angles), np.sin(angles)])
+        circle = np.stack([np.column_stack([xy, np.full(len(xy), offset)])
+                           for offset in (-thickness / 2, thickness / 2)])
+        circle = circle @ rotation.T
+
+        def polygon(pos):
+            pp = camera.project(circle + pos)
+            hulls = [cv2.convexHull(points.astype(np.float32)) for points in pp]
+            _, overlap = cv2.intersectConvexConvex(*hulls)
+            return None if overlap is None else overlap.reshape(-1, 2)
+
+        initial = polygon(position)
+        if initial is None or (initial.min(axis=0) < [4, 4]).any() or (initial.max(axis=0) > [635, 355]).any():
+            return None
+        x0, y0 = np.maximum([0, 0], np.floor(initial.min(axis=0)).astype(int) - 15)
+        x1, y1 = np.minimum([640, 360], np.ceil(initial.max(axis=0)).astype(int) + 16)
+        image = _decode(obs["images"]["wrist"])
+        mask = cyan(image[y0:y1, x0:x1])
+        count, labels, stats, _ = cv2.connectedComponentsWithStats(mask)
+        initial_area = abs(cv2.contourArea(initial.astype(np.float32)))
+        initial_support = np.max(initial @ SUPPORT_DIRS, axis=0)
+        blobs = []
+        for label in range(1, count):
+            x, y, width, height, area = stats[label]
+            if (x <= 0 or y <= 0 or x + width >= mask.shape[1] or y + height >= mask.shape[0]
+                    or not max(11., .45 * initial_area) < area < 1.85 * initial_area):
+                continue
+            py, px = np.nonzero(labels == label)
+            points = np.column_stack([px + x0, py + y0])
+            support = np.max(points @ SUPPORT_DIRS, axis=0)
+            error = np.sqrt(np.mean((support - initial_support) ** 2))
+            if error < 20.:
+                blobs.append((error, support, points))
+        if not blobs:
+            return None
+        _, observed, _ = min(blobs, key=lambda item: item[0])
+
+        def residual(delta):
+            uv = polygon(position + np.r_[delta, 0.] / 1000.)
+            if uv is None:
+                return np.full(34, 25.)
+            difference = np.max(uv @ SUPPORT_DIRS, axis=0) - observed
+            return np.r_[difference, .22 * delta]
+
+        def jacobian(delta):
+            offsets = .12 * np.eye(2)
+            return np.column_stack([(residual(delta + offset) - residual(delta - offset)) / .24
+                                    for offset in offsets])
+
+        fit = least_squares(residual, np.zeros(2), jac=jacobian,
+                            bounds=([-14., -14.], [14., 14.]),
+                            loss="soft_l1", f_scale=1.8, max_nfev=26)
+        corrected = position + np.r_[fit.x, 0.] / 1000.
+        if np.sqrt(np.mean(residual(fit.x) ** 2)) > 2.65 or np.linalg.norm(fit.x) > 12.:
+            return None
+        # Do not let uncertain depth set release clearance. The optical fit
+        # corrects horizontal alignment while preserving the commanded height.
+        return corrected, rotation
+
     def refine_held(self, obs, proposal, expected_pos, expected_rotation):
         """Fit the visible perimeter of a held part near its kinematic pose."""
         if self.cameras is None or obs.get("episode_id") != self.episode:
             return None
+        wrist = self.refine_held_wrist(obs, proposal, expected_pos, expected_rotation)
+        if wrist is not None:
+            return wrist
         key = (proposal["kind"], proposal["size"])
         model = SHAPES.get(key)
         if model is None:

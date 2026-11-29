@@ -3,13 +3,15 @@
 import json
 import math
 import os
+import re
 from pathlib import Path
 
 import numpy as np
 from rc_sdk.policy import Policy
 
 from .arm import Arm, HOME, TABLE, UP, axis_rotation, blend_rotation, quat_rotation, rotation_error, frame, unit
-from .motion import (Waypoint, along, bolt_dimensions, interpolate, pad_bottom_offset, part_grasp_width, references,
+from .small_nut import empty_threshold, softer_references
+from .motion import (Waypoint, along, bolt_dimensions, interpolate, nut_dimensions, pad_bottom_offset, part_grasp_width, references as standard_references,
                      rotation_between, scene_frames)
 
 
@@ -28,6 +30,10 @@ PACE_PROFILES = {
 
 def displacement(a, b):
     return float(np.linalg.norm(a - b))
+
+
+def references(part, heading, variant):
+    return softer_references(standard_references(part, heading, variant), part)
 
 
 class Motion:
@@ -49,8 +55,15 @@ class Motion:
         self.reference_kind = ""
         self.released = False
         self.thin_part = False
+        self.gentle_part = False
+        self.release_aperture = None
+        self.precise_release = False
+        self.large_bolt = False
+        self.bolt_insertion = False
+        self.obstacles = []
+        self.active_part = None
 
-    def retarget(self, object_, sample):
+    def retarget(self, object_, sample, preserve_contact=False):
         (source, source_rot), (target, target_rot) = scene_frames(object_)
         (demo_source, demo_source_rot), (demo_target, demo_target_rot) = scene_frames(sample["object"])
         source_align = source_rot @ demo_source_rot.T
@@ -70,7 +83,7 @@ class Motion:
             phase = knot["phase"]
             if phase in ("transit", "aligned"):
                 continue
-            weight = float(phase in ("transfer", "place", "release", "withdraw"))
+            weight = float(phase in ("transfer", "place", "release", "separate", "withdraw"))
             command = np.asarray(knot["position"])
             observed = np.asarray(knot.get("achieved_position", command))
             orient = quat_rotation(knot["orientation"])
@@ -103,9 +116,22 @@ class Motion:
                 bottom = placement.position[2] + pad_bottom_offset(placement.rotation, part_grasp_width(object_))
                 raise_by = np.clip(-.070 - bottom, 0., .013)
                 for knot in out:
-                    if knot.phase in ("place", "release", "withdraw"):
+                    if knot.phase in ("place", "release", "separate", "withdraw"):
                         knot.position[2] += raise_by
-        if object_["kind"] == "washer" and int(object_["size"]) <= 20:
+        if object_["kind"] == "bolt" and object_["destination"] == "hole":
+            release_index = next((index for index, knot in enumerate(out) if knot.phase == "release"), None)
+            if release_index is not None:
+                released = out[release_index]
+                released.hold = max(8, released.hold)
+                if (np.linalg.norm(released.rotation[:2, 2]) > .4 and
+                        not any(knot.phase == "separate" for knot in out)):
+                    away = released.position - .042 * released.rotation[:, 2]
+                    out[release_index + 1:] = [
+                        Waypoint("separate", away, released.rotation, 1.),
+                        Waypoint("withdraw", away + np.array([0., 0., .063]), released.rotation, 1.),
+                    ]
+        if not preserve_contact and object_["kind"] == "washer" and (int(object_["size"]) <= 20 or
+                                                                    object_["destination"] in ("hole", "bolt")):
             grasp = next((knot for knot in out if knot.phase == "grasp"), None)
             if grasp is not None and displacement(source[:2], target[:2]) > .03:
                 delta = target - source
@@ -117,18 +143,129 @@ class Motion:
                     knot.rotation = turn @ knot.rotation
             for knot in out:
                 if knot.phase in ("close", "lift", "carry", "transfer", "place"):
-                    knot.gripper = .13
+                    knot.gripper = .13 if int(object_["size"]) <= 20 else .18
+        if not preserve_contact and object_["kind"] == "nut" and int(object_["size"]) <= 20:
+            for knot in out:
+                if knot.phase in ("close", "lift", "carry", "transfer", "place"):
+                    knot.gripper = .135 + .0035 * (int(object_["size"]) - 12)
+                elif knot.phase in ("approach", "pregrasp", "grasp"):
+                    knot.gripper = .25 + .004 * (int(object_["size"]) - 12)
         if out and out[-1].phase == "release":
             lifted = out[-1].position + np.array([0., 0., .072])
             out.append(Waypoint("withdraw", lifted, out[-1].rotation, 1.))
         return out
 
-    def compile(self, waypoints):
+    def retarget_pick(self, object_, sample, nominal):
+        """Reuse a demonstrated contact and attach a new goal-relative release."""
+        warped = self.retarget(object_, sample, preserve_contact=True)
+        pick = [knot for knot in warped if knot.phase in ("approach", "pregrasp", "grasp", "close", "lift")]
+        learned = next((knot for knot in pick if knot.phase == "close"), None)
+        original = next(knot for knot in nominal if knot.phase == "close")
+        if learned is None or not pick or pick[-1].phase != "lift":
+            return None
+        if displacement(learned.position, original.position) > .021:
+            return None
+        last = pick[-1]
+        plan = list(pick)
+        for knot in nominal:
+            if knot.phase not in ("transfer", "place", "release", "separate", "withdraw"):
+                continue
+            relative = knot.rotation @ original.rotation.T
+            position = knot.position + relative @ (learned.position - original.position)
+            rotation = relative @ learned.rotation
+            if knot.phase == "transfer":
+                position[2] = max(position[2], last.position[2] - .010)
+            elif knot.phase in ("place", "release") and object_["destination"] in ("hole", "pocket"):
+                bottom = position[2] + pad_bottom_offset(rotation, part_grasp_width(object_))
+                position[2] += np.clip(-.070 - bottom, 0., .012)
+            grip = learned.gripper if knot.phase in ("transfer", "place") else knot.gripper
+            plan.append(Waypoint(knot.phase, position, rotation, grip, knot.hold))
+        return plan
+
+    def mark_placed(self, part):
+        centre = np.asarray(part["target"], dtype=float)
+        kind, size = part["kind"], int(part["size"])
+        if kind == "nut":
+            width, thickness = nut_dimensions(size)
+            radius, half_height = width / np.sqrt(3.), thickness / 2.
+        elif kind == "bolt":
+            length, head, width = bolt_dimensions(size)
+            upright = abs(float(part["target_axis"][2])) > .75
+            radius = width / np.sqrt(3.) if upright else (length + head) / 2.
+            half_height = (length + head) / 2. if upright else width / 2.
+        else:
+            radius = {12: .012, 16: .015, 20: .0185, 33: .030}.get(size, .030)
+            half_height = .003
+        self.obstacles.append((part, centre, radius, half_height))
+
+    def clear_placed_parts(self, knot):
+        if not self.obstacles:
+            return True
+        if self.active_part is not None and self.active_part["destination"] == "tray":
+            return True
+        centre = knot.position
+        approach = knot.rotation[:, 2]
+        closing = knot.rotation[:, 1]
+        reach = .116 if knot.gripper > .80 else .138
+        if knot.phase in ("place", "release", "separate"):
+            width = part_grasp_width(self.active_part) if self.active_part else .035
+            half_span = .006 + width / 2.
+        else:
+            half_span = .015 if knot.gripper < .45 else .061
+        tip = centre + reach * approach
+        for part, offset, radius, half_height in self.obstacles:
+            if self.active_part is not None:
+                goal = np.asarray(self.active_part["target"])
+                if displacement(goal[:2], offset[:2]) < .012:
+                    continue
+            relative = offset - centre
+            length = float(relative @ approach)
+            # Ignore points behind the coupling or beyond the fingertip.
+            if length < -.018 or length > reach + half_height + .012:
+                continue
+            near = centre + np.clip(length, .025, reach) * approach
+            if abs(near[2] - offset[2]) > half_height + .024:
+                continue
+            if displacement(near[:2], offset[:2]) <= radius + .022:
+                return False
+            if knot.phase not in ("place", "release", "separate", "withdraw"):
+                continue
+            for sign in (-1., 1.):
+                fingertip = tip + sign * half_span * closing
+                if (abs(fingertip[2] - offset[2]) < half_height + .013 and
+                        displacement(fingertip[:2], offset[:2]) <= radius + .012):
+                    return False
+        return True
+
+    def payload_clearance(self, waypoints):
+        part = self.active_part
+        if not self.obstacles or part is None or part["kind"] != "bolt" or int(part["size"]) < 30 or part["destination"] != "hole":
+            return waypoints
+        grasp = next((knot for knot in waypoints if knot.phase == "close"), None)
+        if grasp is None:
+            return waypoints
+        length, head, _ = bolt_dimensions(int(part["size"]))
+        below = displacement(grasp.position, np.asarray(part["source"])) + .5 * (length + head)
+        top = max(offset[2] + height for _, offset, _, height in self.obstacles)
+        height = min(.235, top + below + .042)
+        out = []
+        for knot in waypoints:
+            if knot.phase in ("lift", "carry", "transfer") and knot.position[2] < height:
+                position = knot.position.copy()
+                position[2] = height
+                knot = Waypoint(knot.phase, position, knot.rotation, knot.gripper, knot.hold)
+            out.append(knot)
+        return out
+
+    def compile(self, waypoints, at_pregrasp=False):
+        waypoints = self.payload_clearance(waypoints)
         q = self.target.copy()
         plan = []
         where, orient = self.arm.pose(self.target)
-        last = None
-        if waypoints[0].phase == "approach" and where[2] < .12:
+        last = Waypoint("pregrasp", where, orient, self.gripper) if at_pregrasp else None
+        if at_pregrasp:
+            waypoints = [k for k in waypoints if k.phase not in ("approach", "pregrasp", "transit")]
+        elif waypoints[0].phase == "approach" and where[2] < .12:
             raise_palm = where.copy()
             raise_palm[2] = .135
             last = Waypoint("transit", where, orient, self.gripper)
@@ -145,6 +282,8 @@ class Motion:
                 via = [interpolate(last, waypoint, (i + 1) / count) for i in range(count - 1)]
                 via.append(waypoint)
             for i, knot in enumerate(via):
+                if not self.clear_placed_parts(knot):
+                    return None
                 new_q, err = self.arm.solve(knot.position, knot.rotation, q)
                 if err > .002 or self.arm.clearance(new_q) < .004 or self.arm.camera_clearance() < .007:
                     return None
@@ -175,17 +314,28 @@ class Motion:
             old = q
         return elapsed
 
-    def prepare(self, object_, attempt):
+    def prepare(self, object_, attempt, at_pregrasp=False):
+        target = np.asarray(object_["target"][:2])
+        placed_neighbor = any(displacement(target, centre[:2]) < .16 for _, centre, _, _ in self.obstacles)
+        if placed_neighbor:
+            object_ = dict(object_, placed_neighbor=True)
         kind = object_["kind"]
         size = int(object_["size"])
         destination = object_["destination"]
+        self.active_part = object_
         self.thin_part = kind == "washer" and size <= 20
+        self.release_aperture = None
+        self.precise_release = kind == "nut" and destination == "pocket"
+        self.large_bolt = kind == "bolt" and size >= 24 and destination in ("hole", "stage")
+        self.bolt_insertion = kind == "bolt" and destination == "hole"
+        self.gentle_part = self.thin_part or (kind == "nut" and size <= 20) or (
+            kind == "washer" and destination in ("hole", "bolt"))
         axis_z = float(object_.get("axis", [0., 0., 1.])[2])
         target_axis_z = float(object_.get("target_axis", UP)[2])
         compatible = [sample for sample in self.library if sample["object"]["kind"] == kind and
-                      int(sample["object"]["size"]) == size and sample["object"]["destination"] == destination and
+                      int(sample["object"]["size"]) == size and
                       abs(axis_z - sample["object"]["axis"][2]) < .25 and
-                      abs(target_axis_z - sample["object"].get("target_axis", UP)[2]) < .35]
+                      (attempt > 0 or not sample.get("retry_only", False))]
         start_angle = math.atan2(object_["target"][1], object_["target"][0])
         # Reference selection uses scene correspondence and only accepts retargeted
         # grasps that remain close to the analytical contact manifold.
@@ -198,22 +348,46 @@ class Motion:
             score_penalty = .002 * max(0., 99. - sample.get("episode_score", 85.))
             support_penalty = .05 * (sample_object.get("support") != object_.get("support"))
             candidates.append((np.linalg.norm(local) + .14 * axis_cost + score_penalty + support_penalty, sample))
-        for _, sample in sorted(candidates, key=lambda item: item[0])[:4] if attempt == 0 else []:
-            retargeted = self.retarget(object_, sample)
+        ranked_samples = [sample for _, sample in sorted(candidates, key=lambda item: item[0])]
+        same_goal = [sample for sample in ranked_samples if sample["object"]["destination"] == destination and
+                     abs(target_axis_z - sample["object"].get("target_axis", UP)[2]) < .35]
+        if attempt == 0:
+            full_replays = same_goal[:4]
+        else:
+            donors = [sample for sample in same_goal if sample.get("retry_only", False)]
+            full_replays = donors[attempt - 1:attempt + 2]
+        for sample in full_replays:
+            donor = sample.get("retry_only", False)
+            retargeted = self.retarget(object_, sample, preserve_contact=donor)
             grasp = next((k for k in retargeted if k.phase == "grasp"), None)
             if grasp is None or not any(k.phase == "release" for k in retargeted):
                 continue
-            if displacement(analytic[2].position, grasp.position) > .010:
+            if displacement(analytic[2].position, grasp.position) > (.017 if donor else .010):
                 continue
-            candidate = self.compile(retargeted)
+            candidate = self.compile(retargeted, at_pregrasp)
             if candidate:
                 self.plan = candidate
-                self.reference_kind = "recorded"
+                self.reference_kind = "recorded retry" if donor else "recorded"
                 self.cursor = 0
                 self.ticks = 0
                 return True
+        reuse_pick = size <= 20 and (kind == "nut" or (kind == "washer" and destination in ("hole", "bolt")))
+        if destination != "stage" and reuse_pick and attempt < 2:
+            normal = [sample for sample in ranked_samples if not sample.get("retry_only", False)]
+            for sample in normal[attempt:attempt + 5]:
+                remapped = self.retarget_pick(object_, sample, analytic)
+                if remapped is None:
+                    continue
+                candidate = self.compile(remapped, at_pregrasp)
+                if candidate:
+                    self.plan = candidate
+                    self.reference_kind = "recorded grasp"
+                    self.cursor = 0
+                    self.ticks = 0
+                    return True
         candidate = None
-        variant_order = (1, 0, 2, 3) if destination == "hole" and kind == "bolt" else (0, 1, 2, 3)
+        compensate_torque = size >= 30 and attempt == 0 and abs(axis_z) < .25
+        variant_order = (1, 0, 2, 3) if destination == "hole" and kind == "bolt" and not compensate_torque else (0, 1, 2, 3)
         angles = [start_angle + difference for difference in (0, -.65, .65, -1.25, 1.25, -1.9, 1.9, math.pi)]
         if destination == "hole" and kind == "bolt" and abs(axis_z) < .25:
             axis = object_["axis"]
@@ -232,7 +406,7 @@ class Motion:
             alternatives = sorted([original, mirrored], key=lambda w: np.linalg.norm(
                 rotation_error(w[0].rotation, current_rotation)))
             for waypoints in alternatives:
-                candidate = self.compile(waypoints)
+                candidate = self.compile(waypoints, at_pregrasp)
                 if candidate is not None:
                     if not pick_fastest:
                         break
@@ -311,14 +485,26 @@ class Motion:
         self.gripper = knot.gripper
         if knot.phase == "release":
             self.released = True
+            if self.precise_release and self.release_aperture is None:
+                self.release_aperture = min(.96, float(obs["proprio"]["gripper"]) + .15)
+        if knot.phase in ("release", "withdraw") and knot.gripper > .9 and self.release_aperture is not None:
+            self.gripper = self.release_aperture
         self.ticks += 1
-        gentle_carry = self.thin_part and knot.phase in ("lift", "carry", "transfer", "place")
+        gentle_carry = self.gentle_part and knot.phase in ("lift", "carry", "transfer", "place")
         speed_limit, _, _, cutoff = self.pace
-        speed = .20 if knot.phase == "tip" else (.27 if gentle_carry else speed_limit)
-        acceleration = .010 if gentle_carry or knot.phase == "tip" else .018
+        heavy_carry = self.large_bolt and knot.phase in ("carry", "transfer")
+        terminal_insert = self.bolt_insertion and knot.phase in ("place", "separate", "withdraw")
+        speed = speed_limit
+        if knot.phase == "tip":
+            speed = min(speed, .20)
+        if gentle_carry:
+            speed = min(speed, .27)
+        if heavy_carry:
+            speed = min(speed, .34)
+        if terminal_insert:
+            speed = min(speed, .24)
+        acceleration = .009 if terminal_insert else (.010 if gentle_carry or heavy_carry or knot.phase == "tip" else .018)
         delta = self.arm.limit_delta(self.target, q - self.target, self.last_delta, speed, acceleration)
-        if np.max(np.abs(q - self.target)) < .010:
-            delta = q - self.target
         self.target += delta
         self.last_delta = delta
         if np.max(np.abs(q - self.target)) < (.004 if endpoint else cutoff):
@@ -351,6 +537,9 @@ class DittoPolicy(Policy):
         self.motion.start()
         self.queue = None
         self.part = None
+        self.claimed_goals = []
+        self.expected_goals = 0
+        self.order_critical = False
         self.attempt = 0
         self.last_step = None
         self.view_attempts = 0
@@ -358,12 +547,19 @@ class DittoPolicy(Policy):
         self.staging_target = None
         self.recovery_center = None
         self.closed_checked = False
+        self.grasp_visually_checked = False
+        self.source_refined = False
+        self.reseat_goals = []
+        self.seating = False
         self.refined = False
         self.replays = 0
         self.synthesized = 0
 
     def _perceive(self, obs):
         proposals = list(self.vision.infer(obs))
+        self.expected_goals = max(self.expected_goals, len(proposals), getattr(self.vision, "expected_goals", 0))
+        self.order_critical = self.expected_goals > 1 and bool(
+            re.search(r"\b(?:then|first|before|after|through)\b", obs["instruction"].lower()))
         for index, part in enumerate(proposals):
             if part.get("support") != "washer":
                 continue
@@ -386,10 +582,28 @@ class DittoPolicy(Policy):
         target = displacement(np.asarray(left["target"]), np.asarray(right["target"]))
         return source + 2 * target
 
+    @classmethod
+    def _same_goal(cls, left, right):
+        if not cls._same_skill(left, right):
+            return False
+        return displacement(np.asarray(left["target"]), np.asarray(right["target"])) < .024
+
+    def _remember_new_goals(self, observed, active):
+        known = [*self.claimed_goals, *(self.queue or [])]
+        if active is not None:
+            known.append(active)
+        for proposal in observed:
+            if len(known) >= self.expected_goals or proposal.get("vision_error", 0.) > 1.:
+                continue
+            if any(self._same_goal(proposal, other) for other in known):
+                continue
+            self.queue.append(proposal)
+            known.append(proposal)
+
     def _refresh_queue(self, observed):
         available = list(observed)
         for index, planned in enumerate(self.queue or []):
-            matching = [p for p in available if self._same_skill(p, planned)]
+            matching = [p for p in available if self._same_goal(p, planned)]
             if not matching:
                 continue
             match = min(matching, key=lambda p: self._association_cost(p, planned))
@@ -417,12 +631,37 @@ class DittoPolicy(Policy):
             if any(displacement(np.asarray(other["source"])[:2], target[:2]) < .08 for other in self.queue or ()):
                 continue
             target[2] = TABLE + flats / 2
-            staging = dict(part, target=target.tolist(), target_axis=sideways.tolist(), destination="stage")
+            source_axis = np.asarray(part["axis"])
+            axis = sideways if source_axis @ sideways >= 0. else -sideways
+            staging = dict(part, target=target.tolist(), target_axis=axis.tolist(), destination="stage")
             if self.motion.prepare(staging, self.attempt):
                 self.staging_target = target
                 return True
         if part["axis"][2] > .95:
             return self._tip_upright(part)
+        return False
+
+    def _stage_nut(self, part):
+        """Set an edge-standing nut flat before the precise pocket placement."""
+        origin = np.asarray(part["source"])
+        yaw = float(part.get("fixture_yaw", -math.pi / 2))
+        outward = along(yaw)
+        sideways = along(yaw + math.pi / 2)
+        _, thickness = nut_dimensions(int(part["size"]))
+        toward = unit(np.array([.66, -.33, origin[2]]) - origin)
+        shifts = (toward * .11, outward * .06 + sideways * .085, outward * .06 - sideways * .085)
+        for shift in shifts:
+            target = origin + shift
+            if not .38 < target[0] < .88 or not -.47 < target[1] < -.23:
+                continue
+            if any(displacement(np.asarray(other["source"])[:2], target[:2]) < .09 for other in self.queue or ()):
+                continue
+            target[2] = TABLE + thickness / 2.
+            staging = dict(part, target=target.tolist(), target_axis=UP.tolist(), target_rotation=np.eye(3).tolist(),
+                           target_yaw=0., destination="stage")
+            if self.motion.prepare(staging, self.attempt):
+                self.staging_target = target
+                return True
         return False
 
     def _tip_upright(self, part):
@@ -466,21 +705,38 @@ class DittoPolicy(Policy):
         return False
 
     def _begin(self, part, allow_staging=True):
+        peripheral_large = (int(part["size"]) >= 24 and
+                            (part["source"][1] < -.47 or part["source"][1] > .36))
         can_stage = (allow_staging and part["kind"] == "bolt" and part["destination"] == "hole"
-                     and part["axis"][2] > .75 and self.staging_target is None)
-        prefer_stage = can_stage and (part["axis"][2] > .96 or part["size"] >= 24)
+                     and (part["axis"][2] > .75 or peripheral_large) and self.staging_target is None)
+        prefer_stage = can_stage and (part["axis"][2] > .96 or part["size"] >= 30 or
+                                     (part["size"] >= 24 and part["axis"][2] > .75))
+        edge_nut = (allow_staging and part["kind"] == "nut" and part["destination"] == "pocket" and
+                    int(part["size"]) == 24 and abs(part["axis"][2]) < .35)
         prepared = self._stage_bolt(part) if prefer_stage else False
         if not prepared:
             prepared = self.motion.prepare(part, self.attempt)
+        if not prepared and edge_nut:
+            prepared = self._stage_nut(part)
         if not prepared and can_stage and not prefer_stage:
             prepared = self._stage_bolt(part)
         if prepared:
+            if (self.attempt > 0 and self.motion.reference_kind == "analytical" and
+                    part["kind"] == "washer" and int(part["size"]) == 20 and part["destination"] == "tray"):
+                for _, knot, _ in self.motion.plan:
+                    if knot.phase in ("close", "lift", "carry", "transfer", "place"):
+                        knot.gripper = .24
+            if not any(self._same_goal(part, previous) for previous in self.claimed_goals):
+                self.claimed_goals.append(part)
             self.verify_after = None
             self.closed_checked = False
+            self.grasp_visually_checked = False
+            self.seating = False
+            self.source_refined = False
             self.recovery_center = None
             self.refined = False
             self.motion.released = False
-            self.replays += self.motion.reference_kind == "recorded"
+            self.replays += self.motion.reference_kind.startswith("recorded")
             print(f"[ditto] {part['kind']} M{part['size']} {part['destination']}: {self.motion.reference_kind}"
                   + (" staging" if self.staging_target is not None else " motion"), flush=True)
             self.synthesized += self.motion.reference_kind == "analytical"
@@ -494,7 +750,8 @@ class DittoPolicy(Policy):
             return
         if self.attempt == 2:
             observed = self._refresh_queue(self._perceive(obs))
-            matches = [p for p in observed if self._same_skill(p, self.part)]
+            matches = [p for p in observed if self._same_goal(p, self.part) and
+                       displacement(np.asarray(p["source"]), np.asarray(self.part["source"])) < .085]
             if matches:
                 self.part = min(matches, key=lambda p: self._association_cost(p, self.part))
         self.staging_target = None
@@ -508,18 +765,143 @@ class DittoPolicy(Policy):
         _, knot, endpoint = self.motion.plan[self.motion.cursor]
         return knot.phase, endpoint
 
+    def _refine_source(self, obs):
+        self.source_refined = True
+        if self.staging_target is not None or not hasattr(self.vision, "refine_source"):
+            return
+        fit = self.vision.refine_source(obs, self.part)
+        if fit is None:
+            return
+        if not self._same_goal(fit, self.part):
+            return
+        offset = displacement(np.asarray(fit["source"]), np.asarray(self.part["source"]))
+        if offset > .018:
+            return
+        previous = self.motion.plan, self.motion.cursor, self.motion.ticks, self.motion.reference_kind
+        if self.motion.prepare(fit, self.attempt, at_pregrasp=True):
+            self.part = fit
+        else:
+            self.motion.plan, self.motion.cursor, self.motion.ticks, self.motion.reference_kind = previous
+
     def _refine(self, obs):
         self.refined = True
-        if (self.staging_target is not None or os.environ.get("RC_DITTO_REFINE_HELD") != "1" or
-                self.part["destination"] == "tray" or
-                not hasattr(self.vision, "refine_held")):
+        if self.staging_target is not None or self.part["destination"] == "tray":
             return
         predicted = self.motion.held_prediction(self.part, obs)
         if predicted is None:
             return
-        measured = self.vision.refine_held(obs, self.part, *predicted)
-        if measured is not None:
-            self.motion.align_held(self.part, obs, predicted, measured, gain=.45)
+        wrist = getattr(self.vision, "refine_held_wrist", None)
+        if (os.environ.get("RC_DITTO_REFINE_WRIST_HELD") == "1" and wrist is not None and
+                self.part["kind"] in ("nut", "washer")):
+            measured = wrist(obs, self.part, *predicted)
+            if measured is not None:
+                if displacement(np.asarray(predicted[0])[:2], np.asarray(measured[0])[:2]) > .0015:
+                    self.motion.align_held(self.part, obs, predicted, measured, gain=.78)
+                return
+        if os.environ.get("RC_DITTO_REFINE_HELD") == "1" and hasattr(self.vision, "refine_held"):
+            measured = self.vision.refine_held(obs, self.part, *predicted)
+            if measured is not None:
+                self.motion.align_held(self.part, obs, predicted, measured, gain=.45)
+
+    def _reseat_nut(self, part):
+        """Grip the exposed nut above its pocket and let the flats settle."""
+        centre = np.asarray(part["target"], dtype=float).copy()
+        centre[2] = -.072 + .1377 + .003
+        high = centre + np.array([0., 0., .060])
+        lift = centre + np.array([0., 0., .026])
+        place = centre + np.array([0., 0., .006])
+        _, current = self.motion.arm.pose(self.motion.target)
+        angles = [float(part["target_yaw"]) + index * math.pi / 3 for index in range(6)]
+        rotations = [frame(-UP, along(yaw)) for yaw in angles]
+        rotations.sort(key=lambda rotation: np.linalg.norm(rotation_error(rotation, current)))
+        for rotation in rotations[:4]:
+            plan = self.motion.compile([
+                Waypoint("approach", high, rotation, .50),
+                Waypoint("grasp", centre, rotation, .50),
+                Waypoint("close", centre, rotation, 0., 10),
+                Waypoint("lift", lift, rotation, 0.),
+                Waypoint("place", place, rotation, 0.),
+                Waypoint("release", place, rotation, 1., 8),
+                Waypoint("withdraw", high, rotation, 1.),
+            ])
+            if plan is not None:
+                self.motion.plan = plan
+                self.motion.cursor = 0
+                self.motion.ticks = 0
+                self.motion.precise_release = False
+                self.motion.release_aperture = None
+                self.motion.released = False
+                self.part = part
+                self.seating = True
+                self.reseat_goals.append(part)
+                return True
+        return False
+
+    def _verify_previous(self, obs):
+        old = self.part
+        staged = self.staging_target is not None
+        lost = self.recovery_center is not None
+        search = self.recovery_center if lost else (self.staging_target if staged else np.asarray(old["source"]))
+        self.verify_after = None
+        self.staging_target = None
+        self.part = None
+        self.seating = False
+        status = None
+        if not staged and not lost and hasattr(self.vision, "placement_status"):
+            status = self.vision.placement_status(obs, old)
+        if status is True and len(self.queue) + len(self.claimed_goals) >= self.expected_goals:
+            self.motion.mark_placed(old)
+            return
+
+        observed = self._refresh_queue(self._perceive(obs))
+        self._remember_new_goals(observed, old)
+        if status is True:
+            self.motion.mark_placed(old)
+            return
+        same = [p for p in observed if self._same_goal(p, old) and
+                displacement(np.asarray(p["source"][:2]), search[:2]) < .095 and
+                displacement(np.asarray(p["source"]), np.asarray(old["target"])) > .06]
+        reseat = (status is None and self.order_critical and self.queue and not staged and not lost and not same and
+                  old["kind"] == "nut" and old["destination"] == "pocket" and int(old["size"]) == 24 and
+                  abs(old["axis"][2]) < .35 and obs["step"] < 580 and
+                  not any(self._same_goal(old, prior) for prior in self.reseat_goals))
+        if reseat and self._reseat_nut(old):
+            return
+        retry_limit = 3 if status is False and obs["step"] < 650 else 2
+        if self.attempt < retry_limit:
+            recovered = min(same, key=lambda p: displacement(np.asarray(p["source"]), search)) if same else None
+            can_recover = old["destination"] in ("hole", "pocket") or old["kind"] == "washer"
+            if recovered is None and can_recover and hasattr(self.vision, "recover"):
+                drop_center = self.recovery_center
+                if status is False and drop_center is None and not staged:
+                    drop_center = np.asarray(old["target"])
+                recovered = self.vision.recover(obs, old, drop_center=drop_center)
+            if recovered is not None:
+                self.part = recovered
+                self.attempt += 1
+                if self._begin(recovered, allow_staging=not staged and self.attempt == 1):
+                    return
+                self.part = None
+
+        if status is None and not staged and not lost and not same:
+            self.motion.mark_placed(old)
+        if self.order_critical and (status is False or staged or lost or bool(same)):
+            # An ordered task cannot recover if a later goal is seated first.
+            self.queue.clear()
+
+    def _check_lifted_grasp(self, obs):
+        status = getattr(self.vision, "grasp_status", None)
+        if status is None:
+            self.grasp_visually_checked = True
+            return False
+        expected = self.motion.held_prediction(self.part, obs)
+        if expected is None or displacement(np.asarray(self.part["source"]), expected[0]) < .067:
+            return False
+        self.grasp_visually_checked = True
+        if status(obs, self.part, *expected) is False:
+            self._retry(obs)
+            return True
+        return False
 
     def _lost_grasp(self, obs):
         expected = self.motion.held_prediction(self.part, obs)
@@ -539,31 +921,7 @@ class DittoPolicy(Policy):
         if obs["step"] == self.last_step:
             return self.last_action
         if self.verify_after is not None and obs["step"] >= self.verify_after and self.part is not None:
-            old = self.part
-            self.verify_after = None
-            observed = self._refresh_queue(self._perceive(obs))
-            search = self.recovery_center
-            if search is None:
-                search = self.staging_target if self.staging_target is not None else np.asarray(old["source"])
-            staged = self.staging_target is not None
-            self.staging_target = None
-            same = [p for p in observed if self._same_skill(p, old) and
-                    displacement(np.asarray(p["source"][:2]), search[:2]) < .095 and
-                    displacement(np.asarray(p["source"]), np.asarray(old["target"])) > .06]
-            self.part = None
-            if self.attempt < 2:
-                recovered = min(same, key=lambda p: displacement(np.asarray(p["source"]), search)) if same else None
-                can_recover = old["destination"] in ("hole", "pocket") or old["kind"] == "washer"
-                if recovered is None and can_recover and hasattr(self.vision, "recover"):
-                    if self.recovery_center is None:
-                        recovered = self.vision.recover(obs, old)
-                    else:
-                        recovered = self.vision.recover(obs, old, drop_center=self.recovery_center)
-                if recovered is not None:
-                    self.part = recovered
-                    self.attempt += 1
-                    if not self._begin(recovered, allow_staging=not staged and self.attempt == 1):
-                        self.part = None
+            self._verify_previous(obs)
         if self.queue is None:
             self.queue = self._perceive(obs)
         while self.motion.cursor >= len(self.motion.plan) and self.queue and self.verify_after is None:
@@ -586,26 +944,59 @@ class DittoPolicy(Policy):
                 self.motion.cursor = 0
                 self.motion.ticks = 0
                 phase = "observe"
-        empty = .168 if self.motion.thin_part else .105
-        if phase == "lift" and self.part and not self.closed_checked:
+        can_refine = self.part and (self.part["kind"] == "nut" or
+                                    (self.part["kind"] == "bolt" and self.part["destination"] == "hole" and
+                                     self.part.get("source_pose") == "flat" and
+                                     (self.part["size"] == 16 or
+                                      (self.part["size"] == 24 and self.part["source"][1] < -.46))))
+        if can_refine and not self.source_refined and not self.seating:
+            clearance = float(obs["proprio"]["ee_pos"][2] - self.part["source"][2])
+            if (phase == "pregrasp" and .205 <= clearance <= .270) or phase == "grasp":
+                self._refine_source(obs)
+                phase, endpoint = self._pending()
+        empty = .105
+        if self.motion.thin_part:
+            previous = self.motion.stage
+            if previous == "close" or previous in ("lift", "carry", "transfer", "place"):
+                margin = .010 if self.motion.gripper >= .23 and self.attempt > 0 else .025
+                empty = max(.105, self.motion.gripper + margin)
+        if self.part is not None and self.part["kind"] == "nut" and self.part["size"] <= 20:
+            previous = self.motion.stage
+            if previous == "close" or previous in ("lift", "carry", "transfer", "place"):
+                empty = min(.185, self.motion.gripper + .006)
+        empty = empty_threshold(obs, self.part, empty)
+        if phase == "lift" and self.part and not self.closed_checked and not self.seating:
             self.closed_checked = True
             if obs["proprio"]["gripper"] < empty:
                 self._retry(obs)
                 phase, endpoint = self._pending()
-        if (phase in ("carry", "transfer", "place") and self.part and self.closed_checked
+        inspect_lift = (self.part is not None and self.closed_checked and not self.grasp_visually_checked and
+                        not self.seating and phase in ("lift", "carry", "transfer") and
+                        (self.motion.thin_part or self.motion.large_bolt))
+        if inspect_lift and self._check_lifted_grasp(obs):
+            phase, endpoint = self._pending()
+        if (phase in ("carry", "transfer", "place") and self.part and self.closed_checked and not self.seating
                 and obs["proprio"]["gripper"] < empty):
             self._lost_grasp(obs)
             phase, endpoint = self._pending()
-        if phase in ("transfer", "place") and self.part and not self.refined:
+        if phase in ("transfer", "place") and self.part and not self.refined and not self.seating:
             if phase == "place":
                 self._refine(obs)
+                dwell_enabled = os.environ.get("RC_DITTO_PLACE_DWELL") == "1"
+                ordered_or_mid_bolt = self.order_critical or (
+                    self.part["kind"] == "bolt" and self.part["size"] == 24 and self.part["destination"] == "hole")
+                if dwell_enabled and ordered_or_mid_bolt:
+                    from .settle_release import settle_release
+
+                    settle_release(self)
                 phase, endpoint = self._pending()
 
         self.last_step = obs["step"]
         first = self._action(obs)
         actions = [first]
         if phase in ("idle", ""):
-            actions *= 16
+            pause = 16 if self.verify_after is None else max(1, min(16, self.verify_after - obs["step"]))
+            actions *= pause
         elif phase != "observe":
             chunk = 1 if self.motion.thin_part and phase in ("grasp", "close") else 4
             for _ in range(chunk - 1):
@@ -616,7 +1007,8 @@ class DittoPolicy(Policy):
         elif self.motion.cursor >= len(self.motion.plan):
             self.queue = None
         if phase == "withdraw" and self.motion.cursor >= len(self.motion.plan) and self.motion.released:
-            self.verify_after = obs["step"] + len(actions) + (0 if self.queue else 8)
+            wait = 4 if self.order_critical else (0 if self.queue else 8)
+            self.verify_after = obs["step"] + len(actions) + wait
         self.last_action = first if len(actions) == 1 else {"type": "action_chunk", "actions": actions}
         return self.last_action
 
