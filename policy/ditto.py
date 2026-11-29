@@ -10,7 +10,12 @@ import numpy as np
 from rc_sdk.policy import Policy
 
 from .arm import Arm, HOME, TABLE, UP, axis_rotation, blend_rotation, quat_rotation, rotation_error, frame, unit
+from .late_recovery import recover_when_idle, remember_goals
+from .m12_pickup import applies as ranked_m12, empty_check as check_m12, prepare_ranked, prepare_wide, refresh_source
+from .stack_ring import measure_ring
+from .tray_scan import detect_washer_in_tray, prepare_tray_scan
 from .small_nut import empty_threshold, softer_references
+from .washer_pickup import prepare_m16_washer, prepare_m20_retry
 from .motion import (Waypoint, along, bolt_dimensions, interpolate, nut_dimensions, pad_bottom_offset, part_grasp_width, references as standard_references,
                      rotation_between, scene_frames)
 
@@ -37,9 +42,13 @@ def references(part, heading, variant):
 
 
 class Motion:
-    def __init__(self, library=(), pace="default"):
+    def __init__(self, library=(), pace="default", nut_pace=None):
+        self.primary_pace = pace
+        self.nut_pace = nut_pace or pace
         self.pace = PACE_PROFILES[pace]
         self.pace_name = pace
+        if self.nut_pace not in PACE_PROFILES:
+            raise ValueError(f"Unknown nut pace profile {self.nut_pace!r}")
         self.arm = Arm()
         self.library = library
         self.start()
@@ -165,6 +174,12 @@ class Motion:
             return None
         if displacement(learned.position, original.position) > .021:
             return None
+        if object_.get("stack_washer") and os.environ.get("RC_DITTO_STACK_CLAMP") == "1":
+            # Recorded tray grasps can use full closing pressure. A ring being
+            # delivered to a bore must retain broad, level contact between pads.
+            for knot in pick:
+                if knot.phase in ("close", "lift"):
+                    knot.gripper = max(knot.gripper, .10)
         last = pick[-1]
         plan = list(pick)
         for knot in nominal:
@@ -322,6 +337,10 @@ class Motion:
         kind = object_["kind"]
         size = int(object_["size"])
         destination = object_["destination"]
+        self.pace_name = self.nut_pace if kind == "nut" else self.primary_pace
+        self.pace = PACE_PROFILES[self.pace_name]
+        if kind == "nut" and size <= 20 and attempt > 0:
+            object_ = dict(object_, _wide_nut_retry=True)
         self.active_part = object_
         self.thin_part = kind == "washer" and size <= 20
         self.release_aperture = None
@@ -528,7 +547,9 @@ class DittoPolicy(Policy):
             library = json.load(file)
         if library["version"] != 1 or not library["demonstrations"]:
             raise ValueError("Expected a non-empty version 1 demonstration library")
-        self.motion = Motion(library["demonstrations"])
+        self.motion = Motion(library["demonstrations"],
+                             pace=os.environ.get("RC_DITTO_PACE_PROFILE", "default"),
+                             nut_pace=os.environ.get("RC_DITTO_NUT_PACE_PROFILE"))
         self.vision = Vision()
         self.episode_id = None
 
@@ -538,6 +559,18 @@ class DittoPolicy(Policy):
         self.queue = None
         self.part = None
         self.claimed_goals = []
+        self.recovery_goals = []
+        self.order_slot = 0
+        self.parked_goals = {}
+        self.tray_verified = []
+        self.tray_scan_goals = []
+        self.tray_scanning = False
+        self.tray_scan_settled = False
+        self.stack_ring = None
+        self.stack_missing = False
+        self.late_idle = None
+        self.late_observing = False
+        self.late_recovery_round = 0
         self.expected_goals = 0
         self.order_critical = False
         self.attempt = 0
@@ -545,6 +578,7 @@ class DittoPolicy(Policy):
         self.view_attempts = 0
         self.verify_after = None
         self.staging_target = None
+        self.staged_prior = None
         self.recovery_center = None
         self.closed_checked = False
         self.grasp_visually_checked = False
@@ -560,6 +594,22 @@ class DittoPolicy(Policy):
         self.expected_goals = max(self.expected_goals, len(proposals), getattr(self.vision, "expected_goals", 0))
         self.order_critical = self.expected_goals > 1 and bool(
             re.search(r"\b(?:then|first|before|after|through)\b", obs["instruction"].lower()))
+        if os.environ.get("RC_DITTO_STACK_VERIFY", "1") == "1":
+            known_bolt = next((part for part in self.recovery_goals if part.get("support") == "washer"), None)
+            if known_bolt is not None:
+                anchor = np.asarray(known_bolt["target"][:2])
+                known_washer = next((p for p in self.recovery_goals if p["kind"] == "washer"
+                                     and p["destination"] == "hole"
+                                     and displacement(np.asarray(p["target"][:2]), anchor) < .012), None)
+                stable = []
+                for part in proposals:
+                    if displacement(np.asarray(part["target"][:2]), anchor) < .012:
+                        if part["kind"] == "bolt" and self._same_skill(part, known_bolt):
+                            part = dict(part, support="washer", target=known_bolt["target"])
+                        if part["kind"] == "washer" and known_washer is not None and part["size"] != known_washer["size"]:
+                            continue
+                    stable.append(part)
+                proposals = stable
         for index, part in enumerate(proposals):
             if part.get("support") != "washer":
                 continue
@@ -569,6 +619,7 @@ class DittoPolicy(Policy):
                         displacement(np.asarray(washer["target"][:2]), np.asarray(part["target"][:2])) < .01):
                     proposals.insert(index, proposals.pop(source_index))
                     break
+        remember_goals(self, proposals)
         return proposals
 
     @staticmethod
@@ -587,6 +638,28 @@ class DittoPolicy(Policy):
         if not cls._same_skill(left, right):
             return False
         return displacement(np.asarray(left["target"]), np.asarray(right["target"])) < .024
+
+    def _mark_placed(self, part):
+        bound = self.order_critical and getattr(self.vision, "order_count", 0)
+        if not bound or not any(self._same_goal(part, other) for other, *_ in self.motion.obstacles):
+            self.motion.mark_placed(part)
+        if bound and part.get("order_slot") == self.order_slot:
+            self.order_slot += 1
+
+    def _bind_queue(self):
+        if not (self.order_critical and getattr(self.vision, "order_count", 0)):
+            return
+        eligible = []
+        for part in self.queue:
+            slot = part.get("order_slot")
+            if slot == self.order_slot:
+                eligible.append(part)
+            elif slot is not None and slot > self.order_slot:
+                self.parked_goals[slot] = part
+        parked = self.parked_goals.pop(self.order_slot, None)
+        if parked is not None and not eligible:
+            eligible.append(parked)
+        self.queue = eligible
 
     def _remember_new_goals(self, observed, active):
         known = [*self.claimed_goals, *(self.queue or [])]
@@ -636,6 +709,18 @@ class DittoPolicy(Policy):
             staging = dict(part, target=target.tolist(), target_axis=axis.tolist(), destination="stage")
             if self.motion.prepare(staging, self.attempt):
                 self.staging_target = target
+                length, _, flats = bolt_dimensions(int(part["size"]))
+                radius_deflection = (flats - int(part["size"]) * .001) / 2.
+                laid_axis = unit(axis - UP * (radius_deflection / length))
+                laid_pos = target.copy()
+                laid_pos[2] = TABLE + .25 * (flats + int(part["size"]) * .001)
+                model_y = unit(np.cross(UP, laid_axis))
+                model_x = -laid_axis
+                model_z = np.cross(model_x, model_y)
+                prediction = np.column_stack((model_x, model_y, model_z))
+                self.staged_prior = dict(part, source=laid_pos.tolist(), axis=laid_axis.tolist(),
+                                         source_rotation=prediction.tolist(), source_pose="flat",
+                                         yaw=math.atan2(model_x[1], model_x[0]))
                 return True
         if part["axis"][2] > .95:
             return self._tip_upright(part)
@@ -705,6 +790,13 @@ class DittoPolicy(Policy):
         return False
 
     def _begin(self, part, allow_staging=True):
+        if part["kind"] == "washer" and part["size"] == 20 and part["destination"] == "hole" and (
+                os.environ.get("RC_DITTO_STACK_CLAMP") == "1"):
+            anchor = np.asarray(part["target"][:2])
+            if any(other.get("support") == "washer" and
+                   displacement(np.asarray(other["target"][:2]), anchor) < .012
+                   for other in self.recovery_goals):
+                part = dict(part, stack_washer=True)
         peripheral_large = (int(part["size"]) >= 24 and
                             (part["source"][1] < -.47 or part["source"][1] > .36))
         can_stage = (allow_staging and part["kind"] == "bolt" and part["destination"] == "hole"
@@ -714,8 +806,17 @@ class DittoPolicy(Policy):
         edge_nut = (allow_staging and part["kind"] == "nut" and part["destination"] == "pocket" and
                     int(part["size"]) == 24 and abs(part["axis"][2]) < .35)
         prepared = self._stage_bolt(part) if prefer_stage else False
+        if not prepared and ranked_m12(part):
+            wide = os.environ.get("RC_DITTO_M12_WIDE", "forward")
+            if wide in ("forward", "reverse"):
+                prepared = prepare_wide(self.motion, part, self.attempt, reverse=wide == "reverse")
+            elif os.environ.get("RC_DITTO_M12_RANKED") == "1":
+                prepared = prepare_ranked(self.motion, part, self.attempt)
         if not prepared:
             prepared = self.motion.prepare(part, self.attempt)
+            if prepared:
+                prepare_m16_washer(self.motion, part)
+                prepare_m20_retry(self.motion, part, self.attempt)
         if not prepared and edge_nut:
             prepared = self._stage_nut(part)
         if not prepared and can_stage and not prefer_stage:
@@ -743,6 +844,9 @@ class DittoPolicy(Policy):
         return prepared
 
     def _retry(self, obs):
+        wide = os.environ.get("RC_DITTO_M12_WIDE", "forward")
+        if self.attempt == 0 and wide in ("forward", "reverse") and ranked_m12(self.part):
+            self.part = refresh_source(self.vision, obs, self.part)
         self.attempt += 1
         if self.attempt >= 3:
             self.motion.cursor = len(self.motion.plan)
@@ -755,6 +859,7 @@ class DittoPolicy(Policy):
             if matches:
                 self.part = min(matches, key=lambda p: self._association_cost(p, self.part))
         self.staging_target = None
+        self.staged_prior = None
         if not self._begin(self.part, allow_staging=self.attempt == 1):
             self.motion.cursor = len(self.motion.plan)
             self.part = None
@@ -843,20 +948,76 @@ class DittoPolicy(Policy):
         lost = self.recovery_center is not None
         search = self.recovery_center if lost else (self.staging_target if staged else np.asarray(old["source"]))
         self.verify_after = None
+        previous_stage_prior = self.staged_prior
         self.staging_target = None
+        self.staged_prior = None
         self.part = None
         self.seating = False
         status = None
-        if not staged and not lost and hasattr(self.vision, "placement_status"):
+        order_binding = self.order_critical and getattr(self.vision, "order_count", 0)
+        revalidate_loss = (self.order_critical and getattr(self.vision, "ordered_tray_washer", False)
+                           and old["kind"] == "washer" and old["destination"] == "tray")
+        if not staged and (not lost or revalidate_loss) and hasattr(self.vision, "placement_status"):
             status = self.vision.placement_status(obs, old)
+        if revalidate_loss and lost and status is not True:
+            contained = self.vision.tray_contains_washer(obs, old, self.tray_verified)
+            if contained is None and self.tray_scanning:
+                contained = detect_washer_in_tray(obs, self.vision.fixture, old, self.tray_verified)
+            if contained is not None:
+                self.tray_verified.append(contained)
+                status = True
+            elif (self.tray_scanning and not self.tray_scan_settled
+                  and os.environ.get("RC_DITTO_ORDER_TRAY_SETTLE", "1") == "1"):
+                self.tray_scan_settled = True
+                self.part = old
+                self.verify_after = obs["step"] + 24
+                return
+            elif (os.environ.get("RC_DITTO_ORDER_TRAY_SCAN", "1") == "1" and not self.tray_scanning
+                  and obs["step"] < 690 and self.vision.fixture is not None
+                  and not any(self._same_goal(old, goal) for goal in self.tray_scan_goals)
+                  and prepare_tray_scan(self.motion, self.vision.fixture)):
+                self.tray_scan_goals.append(old)
+                self.tray_scanning = True
+                self.tray_scan_settled = False
+                self.part = old
+                return
+        self.tray_scanning = False
+        fitted_retry = None
+        checking_stack = (os.environ.get("RC_DITTO_STACK_VERIFY", "1") == "1" and old["kind"] == "washer"
+                          and old["size"] in (20, 33) and old["destination"] == "hole"
+                          and any(p.get("support") == "washer" and displacement(
+                              np.asarray(p["target"][:2]), np.asarray(old["target"][:2])) < .012
+                              for p in self.recovery_goals))
+        if checking_stack:
+            fit = measure_ring(self.vision, obs, old)
+            target = np.asarray(old["target"], dtype=float)
+            if fit is not None:
+                estimate, _ = fit
+                offset = displacement(estimate[:2], target[:2])
+                if .011 < offset < .023:
+                    self.stack_ring = None
+                    self.stack_missing = True
+                    status = False
+                    source = np.r_[estimate[:2], target[2]]
+                    fitted_retry = dict(old, source=source.tolist(), axis=[0., 0., 1.], yaw=0.,
+                                        source_rotation=np.eye(3).tolist(), source_pose="flat",
+                                        source_floor=TABLE + .115)
+                elif offset < .009:
+                    self.stack_ring = estimate
+                    self.stack_missing = False
+            elif lost and displacement(search[:2], target[:2]) > .045:
+                self.stack_ring = None
+                self.stack_missing = True
+            elif status is True:
+                self.stack_missing = False
         if status is True and len(self.queue) + len(self.claimed_goals) >= self.expected_goals:
-            self.motion.mark_placed(old)
+            self._mark_placed(old)
             return
 
         observed = self._refresh_queue(self._perceive(obs))
         self._remember_new_goals(observed, old)
         if status is True:
-            self.motion.mark_placed(old)
+            self._mark_placed(old)
             return
         same = [p for p in observed if self._same_goal(p, old) and
                 displacement(np.asarray(p["source"][:2]), search[:2]) < .095 and
@@ -869,13 +1030,18 @@ class DittoPolicy(Policy):
             return
         retry_limit = 3 if status is False and obs["step"] < 650 else 2
         if self.attempt < retry_limit:
-            recovered = min(same, key=lambda p: displacement(np.asarray(p["source"]), search)) if same else None
+            recovered = fitted_retry
+            if recovered is None and same:
+                recovered = min(same, key=lambda p: displacement(np.asarray(p["source"]), search))
             can_recover = old["destination"] in ("hole", "pocket") or old["kind"] == "washer"
             if recovered is None and can_recover and hasattr(self.vision, "recover"):
                 drop_center = self.recovery_center
                 if status is False and drop_center is None and not staged:
                     drop_center = np.asarray(old["target"])
                 recovered = self.vision.recover(obs, old, drop_center=drop_center)
+            if (recovered is None and staged and not lost and previous_stage_prior is not None and self.closed_checked and
+                    self.motion.released and obs["proprio"]["gripper"] > .70):
+                recovered = previous_stage_prior
             if recovered is not None:
                 self.part = recovered
                 self.attempt += 1
@@ -884,9 +1050,14 @@ class DittoPolicy(Policy):
                 self.part = None
 
         if status is None and not staged and not lost and not same:
-            self.motion.mark_placed(old)
+            self._mark_placed(old)
         if self.order_critical and (status is False or staged or lost or bool(same)):
-            # An ordered task cannot recover if a later goal is seated first.
+            # Preserve later verified roles while leaving them unavailable.
+            if order_binding:
+                for proposal in self.queue:
+                    slot = proposal.get("order_slot")
+                    if slot is not None and slot > self.order_slot:
+                        self.parked_goals[slot] = proposal
             self.queue.clear()
 
     def _check_lifted_grasp(self, obs):
@@ -924,10 +1095,26 @@ class DittoPolicy(Policy):
             self._verify_previous(obs)
         if self.queue is None:
             self.queue = self._perceive(obs)
+        self._bind_queue()
+        if os.environ.get("RC_DITTO_LATE_RECOVERY", "1") == "1":
+            recover_when_idle(self, obs)
+            self._bind_queue()
         while self.motion.cursor >= len(self.motion.plan) and self.queue and self.verify_after is None:
             self.part = self.queue.pop(0)
-            self.attempt = 0
+            self.attempt = self.part.get("late_recovery_attempt", 0)
             self.staging_target = None
+            self.staged_prior = None
+            if self.part.get("support") == "washer" and self.stack_missing:
+                self.part = None
+                continue
+            if self.part.get("support") == "washer" and self.stack_ring is not None and (
+                    os.environ.get("RC_DITTO_STACK_BIAS") == "1"):
+                target = np.asarray(self.part["target"], dtype=float)
+                offset = self.stack_ring[:2] - target[:2]
+                correction = np.linalg.norm(offset)
+                if .0018 < correction < .0065:
+                    target[:2] += offset * min(.37, .0012 / correction)
+                    self.part = dict(self.part, target=target.tolist())
             if not self._begin(self.part):
                 self.part = None
         phase, endpoint = self._pending()
@@ -965,7 +1152,12 @@ class DittoPolicy(Policy):
             if previous == "close" or previous in ("lift", "carry", "transfer", "place"):
                 empty = min(.185, self.motion.gripper + .006)
         empty = empty_threshold(obs, self.part, empty)
-        if phase == "lift" and self.part and not self.closed_checked and not self.seating:
+        check_phase = phase == "lift"
+        m12_ranked = os.environ.get("RC_DITTO_M12_RANKED") == "1"
+        m12_wide = os.environ.get("RC_DITTO_M12_WIDE", "forward") in ("forward", "reverse")
+        if (m12_ranked or m12_wide) and ranked_m12(self.part):
+            empty, check_phase = check_m12(self.motion, self.part, obs, phase, empty)
+        if check_phase and self.part and not self.closed_checked and not self.seating:
             self.closed_checked = True
             if obs["proprio"]["gripper"] < empty:
                 self._retry(obs)
@@ -1009,6 +1201,8 @@ class DittoPolicy(Policy):
         if phase == "withdraw" and self.motion.cursor >= len(self.motion.plan) and self.motion.released:
             wait = 4 if self.order_critical else (0 if self.queue else 8)
             self.verify_after = obs["step"] + len(actions) + wait
+        if phase == "tray_scan" and self.motion.cursor >= len(self.motion.plan) and self.tray_scanning:
+            self.verify_after = obs["step"] + len(actions) + 3
         self.last_action = first if len(actions) == 1 else {"type": "action_chunk", "actions": actions}
         return self.last_action
 

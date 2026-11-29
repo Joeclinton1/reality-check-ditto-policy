@@ -317,6 +317,10 @@ def references(part, heading, variant):
         clearance_gap = -.070 - (place[2] + pad_bottom)
         if kind == "bolt":
             length, _, _ = bolt_dimensions(size)
+            if part.get("support") == "washer":
+                # As the jaws open, their lower corners sweep outward. Keep
+                # that sweep clear of the loose ring while the tip is guided.
+                clearance_gap += .011
             release_gap = min(max(release_gap, clearance_gap), length - .005)
         else:
             release_gap = min(max(release_gap, clearance_gap), .022)

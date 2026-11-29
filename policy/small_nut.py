@@ -10,6 +10,7 @@ def softer_references(frames, part):
     if not is_small_nut(part):
         return frames
     close = .163 + .003 * (int(part["size"]) - 12)
+    preopen = .60 if part.get("_wide_nut_retry") and abs(float(part["axis"][2])) < .35 else .33
     pickup_offset, release_offset = -.0005, -.004
     result = []
     for frame in frames:
@@ -20,7 +21,7 @@ def softer_references(frames, part):
         if frame.phase in ("place", "release"):
             position[2] += pickup_offset + release_offset
         if frame.phase in ("approach", "pregrasp", "grasp"):
-            opening = .33
+            opening = preopen
         if frame.phase in ("close", "lift", "carry", "transfer", "place"):
             opening = close
         result.append(replace(frame, position=position, gripper=opening))

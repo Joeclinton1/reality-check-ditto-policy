@@ -2,6 +2,7 @@
 import base64
 from dataclasses import dataclass
 import math
+import os
 import re
 
 import cv2
@@ -9,6 +10,7 @@ import numpy as np
 from scipy.optimize import least_squares, minimize
 from scipy.spatial.transform import Rotation
 
+from .ordered_goal import bind_roles, role_slots
 from .vision_geometry import (BORES, PARTS, POCKETS, SHAPES, SUPPORT_DIRS,
                               TABLE_Z, TRAY, cyan, estimate_geometry,
                               transform_fixture, wrist_camera, yaw_rotation, _clipped_support)
@@ -194,6 +196,7 @@ class _RecoverySearch:
     kind: str
     support: str
     target_axis: np.ndarray
+    accept_placed: bool = False
 
     def accepts(self, origin, fixture_local, mode):
         if np.linalg.norm(origin[:2] - self.centre) > .125:
@@ -207,6 +210,8 @@ class _RecoverySearch:
             return False
         if self.support == "table" and (on_deck or in_tray):
             return False
+        if self.accept_placed:
+            return in_tray
         if self.destination == "tray" and in_tray:
             return self.kind == "bolt" and self.target_axis[2] > .75 and mode != "standing"
         tolerance = .005 if self.destination == "pocket" else .007
@@ -799,6 +804,10 @@ def _infer(obs, context):
     # to propose placements. Fit part and fixture poses from the RGB views.
     # Public simulator rollouts evaluate the resulting proposals offline.
     instruction = obs["instruction"].lower()
+    new_episode = context is not None and obs.get("episode_id") != context.episode
+    if new_episode:
+        context.order_guard = None
+        context.order_count = 0
     current = {name: _decode(frame) for name, frame in obs["images"].items()}
     goal = {name: _decode(frame) for name, frame in obs["goal"].items()}
     if any(img is None for img in (*current.values(), *goal.values())):
@@ -819,12 +828,36 @@ def _infer(obs, context):
         return []
     detections = _source_regions(cameras, current, goal, fixture)
     _, clauses = _placement_clauses(instruction)
+    slots = role_slots(instruction, clauses) if os.environ.get("RC_DITTO_ORDER_BINDING", "1") == "1" else []
+    scoped_tray_order = (len(slots) >= 2 and slots[0][0] == "washer" and slots[0][1] is not None
+                         and slots[0][2] == "tray" and all(role[2] != "tray" for role in slots[1:]))
+    if not scoped_tray_order:
+        slots = []
+    has_guard = scoped_tray_order and context is not None and context.order_guard is True
+    use_fallback = False
+    if context is not None:
+        context.ordered_tray_washer = scoped_tray_order
     support = [clause for clause in clauses if "washer" in clause and
                re.search(_ANCHOR_WORDS, clause)
                and not re.search(_SEAT_WORDS + "|" + _TRAY_WORDS, clause)]
     proposals = _on_bolt_proposals(cameras, current, goal, fixture, detections, " ".join(support)) if support else []
     board = " and ".join(clause for clause in clauses if clause not in support)
-    targets = _targets(cameras, current, goal, fixture, board) if board.strip() else []
+    reference_cameras, reference_before, reference_goal = cameras, current, goal
+    if has_guard:
+        reference_cameras = context.cameras
+        reference_before = context.initial_images
+        reference_goal = context.goal_images
+    targets = (_targets(reference_cameras, reference_before, reference_goal, fixture, board)
+               if board.strip() else [])
+    ordered_tray = [(kind, size) for kind, size, destination, _ in slots if destination == "tray"]
+    may_add_tray = scoped_tray_order and (context is None or context.order_guard is not False)
+    if may_add_tray and len(ordered_tray) == 1 and not any(target[1] == "tray" for target in targets):
+        key = ordered_tray[0]
+        if key in PARTS:
+            tray_instruction = " ".join(clause for clause in clauses if re.search(_TRAY_WORDS, clause))
+            rotation = _tray_rotation(fixture[2], key[0], _standing_requested(tray_instruction))
+            targets.append((key, "tray", (*TRAY, .004), rotation, 1.5))
+            use_fallback = True
     if context is not None:
         context.expected_goals = max(context.expected_goals, len(targets) + len(support))
     source_options = {}
@@ -835,9 +868,9 @@ def _infer(obs, context):
     for key, destination, local, target_rotation, target_score in targets:
         options = key if isinstance(key, list) else [key]
         tray_scores = {}
-        if destination == "tray" and "wrist" in cameras and len(options) > 1:
-            mask = _goal_mask(current["wrist"], goal["wrist"])
-            tray_scores = _tray_candidates(cameras["wrist"], mask, fixture, local, target_rotation,
+        if destination == "tray" and "wrist" in reference_cameras and len(options) > 1:
+            mask = _goal_mask(reference_before["wrist"], reference_goal["wrist"])
+            tray_scores = _tray_candidates(reference_cameras["wrist"], mask, fixture, local, target_rotation,
                                            options, .111 / tray_slots)
         fitted = []
         for option in options:
@@ -876,7 +909,22 @@ def _infer(obs, context):
             if np.linalg.norm(np.asarray(washer["target"][:2]) - bolt["target"][:2]) < .01:
                 bolt["target"][2] += PARTS[("washer", washer["size"])][0]
                 bolt["support"] = "washer"
-    return _ordered_proposals(proposals, instruction, fixture)
+    proposals = _ordered_proposals(proposals, instruction, fixture)
+    if not scoped_tray_order:
+        return proposals
+    first = slots[0]
+    starts_correctly = bool(proposals and (proposals[0]["kind"], proposals[0]["size"], proposals[0]["destination"])
+                            == (first[0], first[1], first[2]))
+    missing_or_misordered = use_fallback or not starts_correctly
+    if context is None:
+        return bind_roles(proposals, slots, fixture, BORES, POCKETS) if missing_or_misordered else proposals
+    if context.order_guard is None:
+        context.order_guard = missing_or_misordered
+    if not context.order_guard:
+        return proposals
+    context.order_count = len(slots)
+    context.expected_goals = max(context.expected_goals, len(slots))
+    return bind_roles(proposals, slots, fixture, BORES, POCKETS)
 
 def infer(obs):
     """Return pick and place proposals from an initial observation."""
@@ -891,6 +939,9 @@ class Vision:
         self.fixture = None
         self.episode = None
         self.expected_goals = 0
+        self.order_count = 0
+        self.order_guard = None
+        self.ordered_tray_washer = False
         self.initial_images = None
         self.goal_images = None
 
@@ -1024,6 +1075,30 @@ class Vision:
                 if aperture is not None:
                     return True
         return None
+
+    def tray_contains_washer(self, obs, proposal, occupied):
+        """Verify any contained washer pose from the static views after a drop."""
+        if self.fixture is None or obs.get("episode_id") != self.episode:
+            return None
+        key = ("washer", proposal["size"])
+        cameras = {name: view for name, view in self.cameras.items() if name != "wrist"}
+        current = {name: _decode(obs["images"][name]) for name in cameras}
+        if any(image is None for image in current.values()):
+            return None
+        regions = _source_regions(cameras, current, self.initial_images, self.fixture)
+        target = np.asarray(proposal["target"], dtype=float)
+        search = _RecoverySearch(target[:2], target, "tray", key[0], "tray",
+                                 np.asarray(proposal["target_axis"]), accept_placed=True)
+        result = _fit_source(key, cameras, regions, self.fixture, occupied, current,
+                             TABLE_Z + .004, search=search)
+        if result is None or result[0] > 1.65:
+            return None
+        _, _, centre, rotation, _ = result
+        local = (SHAPES[key] @ rotation.T + centre - [*self.fixture[:2], TABLE_Z]) @ yaw_rotation(self.fixture[2])
+        if (local[:, 0].min() < -.123 or local[:, 0].max() > -.024 or
+                np.max(np.abs(local[:, 1])) > .113 or local[:, 2].max() > .028):
+            return None
+        return centre
 
     def placement_status(self, obs, proposal):
         """Return a status only when static RGB provides strong seat evidence."""
