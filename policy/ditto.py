@@ -12,6 +12,7 @@ from rc_sdk.policy import Policy
 from .settings import release_option
 from .fixture_second_rebranch import prepare as rebranch_matching_fixture_second
 from .unordered_fixture_route import can_bridge, compress_carry, matching_pair
+from .hand_fixture_preflight import late_nut_approach
 from .tray_speed import FLOW_SKIP_PHASES, STANDING_SKIP_PHASES, is_fast_tray_part, is_single_tray_instruction, is_small_tray_part, is_standing_source_bolt, tune_tray_waypoints
 from .arm import Arm, HOME, TABLE, UP, axis_rotation, blend_rotation, quat_rotation, rotation_error, frame, unit
 from .tray_goal_recovery import is_tray_sequence, remember_tray_views, rebranch_tray_bolt
@@ -339,7 +340,7 @@ class Motion:
     def _compile_fixture_checked(self, waypoints, at_pregrasp=False, blend_empty=False):
         guard = None
         if (release_option("RC_DITTO_FIXTURE_HAND_PREFLIGHT") == "1"
-                and getattr(self, "singleton_source_approach", False)):
+                and (getattr(self, "singleton_source_approach", False) or late_nut_approach(self.active_part))):
             from .hand_fixture_preflight import source_guard
 
             guard = source_guard(self.active_part)
@@ -563,7 +564,7 @@ class Motion:
         if ranked:
             candidate = min(ranked, key=self.path_steps)
         if (candidate is None and not at_pregrasp
-                and getattr(self, "singleton_source_approach", False)):
+                and (getattr(self, "singleton_source_approach", False) or late_nut_approach(object_))):
             from .hand_fixture_preflight import source_guard
 
             guard = source_guard(object_)

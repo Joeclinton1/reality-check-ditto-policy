@@ -73,9 +73,15 @@ class ApproachClearance:
         return self.transform.T @ normals[index]
 
 
+def late_nut_approach(part):
+    return (part is not None and "late_recovery_attempt" in part
+            and (part["kind"], int(part["size"]), part["destination"]) == ("nut", 30, "pocket"))
+
+
 def source_guard(part):
     if (not part or part.get("fixture_center") is None or part.get("fixture_yaw") is None
-            or (part["kind"], int(part["size"])) not in (("bolt", 16), ("bolt", 24), ("washer", 16), ("washer", 20))):
+            or ((part["kind"], int(part["size"])) not in (("bolt", 16), ("bolt", 24), ("washer", 16), ("washer", 20))
+                and not late_nut_approach(part))):
         return None
     guard = ApproachClearance(part["fixture_center"], part["fixture_yaw"])
     source = guard.transform @ (np.asarray(part["source"]) - guard.fixture)
