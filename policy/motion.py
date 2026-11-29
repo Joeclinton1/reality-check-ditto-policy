@@ -117,6 +117,7 @@ def references(part, heading, variant):
     turn = target_frame @ source_frame.T
     placed_anchor = target.copy()
     heading_vector = along(heading)
+    outward_lean = np.array([0., math.copysign(1., source[1]) * float(part.get("_far_side_pull", 0.)), 0.])
     if kind == "bolt":
         standing_tray = destination == "tray" and target_frame[2, 2] > .85
         length, head, flats = bolt_dimensions(size)
@@ -190,7 +191,7 @@ def references(part, heading, variant):
                 lead = (-.18 if side_plane and points_inward else .38) + (.06, .0, -.07, .13)[variant % 4]
             if standing_tray:
                 lead = -.6
-            approach = unit(-UP + lead * unit(axis - UP * axis[2]))
+            approach = unit(-UP + lead * unit(axis - UP * axis[2]) + outward_lean)
             closing = unit(np.cross(approach, axis))
         anchor += grip_offset * axis
         placed_anchor += grip_offset * target_frame[:, 2]
@@ -226,7 +227,7 @@ def references(part, heading, variant):
             # Pinch the flat faces of the upright nut. This produces a horizontal
             # palm on flattening, so also allow an oblique corner-safe approach.
             facing = normal if normal @ heading_vector >= 0 else -normal
-            approach = unit(-UP - .65 * facing)
+            approach = unit(-UP - float(part.get("_far_side_grip", .65)) * facing)
             closing = unit(np.cross(UP, normal))
             if size == 24 and variant in (0, 2):
                 flats = [math.cos(i * math.pi / 3) * source_frame[:, 0] +
@@ -234,6 +235,8 @@ def references(part, heading, variant):
                 flats.sort(key=lambda value: abs(value[2]))
                 closing = unit(flats[0 if variant == 0 else 1])
                 approach = unit(approach - closing * float(approach @ closing))
+            if part.get("_far_side_pull"):
+                approach = unit(approach + outward_lean - closing * (outward_lean @ closing))
             grasp_rotation = frame(approach, closing)
             flat_choices = []
             for i in range(6):
@@ -359,13 +362,18 @@ def references(part, heading, variant):
         aperture = (.33 + .007 * (size - 12), .63, 1., .55)[variant % 4]
     if kind == "nut" and size <= 20:
         aperture = (.25, .28, .27, .25)[variant % 4] + .004 * (size - 12)
+    transfer = [Waypoint("transfer", above, place_rotation, gentle)]
+    if kind == "bolt" and part.get("_far_side_pull"):
+        midpoint = .5 * (takeoff + above)
+        midpoint[2] = max(.19, midpoint[2])
+        transfer = [Waypoint("transfer", midpoint, grasp_rotation, gentle), *transfer]
     return [
         Waypoint("approach", approach_high, grasp_rotation, aperture),
         Waypoint("pregrasp", before_grasp, grasp_rotation, aperture),
         Waypoint("grasp", grasp, grasp_rotation, aperture),
         Waypoint("close", grasp, grasp_rotation, gentle, 9),
         Waypoint("lift", takeoff, grasp_rotation, gentle),
-        Waypoint("transfer", above, place_rotation, gentle),
+        *transfer,
         Waypoint("place", place, place_rotation, gentle),
         Waypoint("release", place, place_rotation, 1., 8 if kind == "bolt" and destination == "hole" else 5),
         *withdrawal,

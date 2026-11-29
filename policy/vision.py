@@ -2,7 +2,6 @@
 import base64
 from dataclasses import dataclass
 import math
-import os
 import re
 
 import cv2
@@ -10,6 +9,7 @@ import numpy as np
 from scipy.optimize import least_squares, minimize
 from scipy.spatial.transform import Rotation
 
+from .settings import release_option
 from .ordered_goal import bind_roles, role_slots
 from .vision_geometry import (BORES, PARTS, POCKETS, SHAPES, SUPPORT_DIRS,
                               TABLE_Z, TRAY, cyan, estimate_geometry,
@@ -221,7 +221,7 @@ class _RecoverySearch:
 
 
 def _fit_source(key, cameras, detections, fixture, already_used, images, floor=TABLE_Z,
-                search=None, alternatives=False):
+                search=None, alternatives=False, pose_hint=None):
     hypotheses = []
     def contact_terms(params):
         return [52. * math.sin(params[2] - fixture[2]), 25. * (params[3] - 1.0)]
@@ -232,6 +232,8 @@ def _fit_source(key, cameras, detections, fixture, already_used, images, floor=T
             if blob[3] < 11:
                 continue
             for mode, start in _initializations(key, blob, camera, fixture, floor):
+                if pose_hint is not None and mode != pose_hint:
+                    continue
                 if search is not None and (np.linalg.norm(start[:2] - search.centre) > .155 or mode == "leaning"):
                     continue
                 if any(np.linalg.norm(start[:2] - xyz[:2]) < .039 for xyz in already_used):
@@ -804,6 +806,10 @@ def _infer(obs, context):
     # to propose placements. Fit part and fixture poses from the RGB views.
     # Public simulator rollouts evaluate the resulting proposals offline.
     instruction = obs["instruction"].lower()
+    if release_option("RC_DITTO_SEMANTIC_CANONICAL") == "1":
+        from .semantic_roles import normalize_instruction
+        instruction = normalize_instruction(instruction)
+
     new_episode = context is not None and obs.get("episode_id") != context.episode
     if new_episode:
         context.order_guard = None
@@ -828,7 +834,7 @@ def _infer(obs, context):
         return []
     detections = _source_regions(cameras, current, goal, fixture)
     _, clauses = _placement_clauses(instruction)
-    slots = role_slots(instruction, clauses) if os.environ.get("RC_DITTO_ORDER_BINDING") == "1" else []
+    slots = role_slots(instruction, clauses) if release_option("RC_DITTO_ORDER_BINDING") == "1" else []
     scoped_tray_order = (len(slots) >= 2 and slots[0][0] == "washer" and slots[0][1] is not None
                          and slots[0][2] == "tray" and all(role[2] != "tray" for role in slots[1:]))
     if not scoped_tray_order:
@@ -840,7 +846,20 @@ def _infer(obs, context):
     support = [clause for clause in clauses if "washer" in clause and
                re.search(_ANCHOR_WORDS, clause)
                and not re.search(_SEAT_WORDS + "|" + _TRAY_WORDS, clause)]
-    proposals = _on_bolt_proposals(cameras, current, goal, fixture, detections, " ".join(support)) if support else []
+
+    if support and release_option("RC_DITTO_SEMANTIC_POSTS") == "1":
+        from .semantic_roles import post_proposals
+
+        def fit_post(clause):
+            return _on_bolt_proposals(cameras, current, goal, fixture, detections, clause)
+
+        proposals = post_proposals(support, fit_post, _named_sizes)
+    else:
+        proposals = _on_bolt_proposals(cameras, current, goal, fixture, detections, " ".join(support)) if support else []
+
+    if support and release_option("RC_DITTO_SEMANTIC_POST_SEARCH") == "1":
+        from .semantic_post_search import find_posts
+        proposals = find_posts(support, cameras, current, goal, fixture, detections, proposals)
     board = " and ".join(clause for clause in clauses if clause not in support)
     reference_cameras, reference_before, reference_goal = cameras, current, goal
     if has_guard:
@@ -950,6 +969,13 @@ class Vision:
 
     def refine_source(self, obs, proposal):
         """Update a known part using a closer current wrist observation."""
+        if (release_option("RC_DITTO_M20_NUT_AXIS") == "1" and proposal["kind"] == "nut"
+                and int(proposal["size"]) == 20 and proposal["destination"] == "pocket"):
+            from .nut_axis_registration import register_nut_axis
+            corrected = register_nut_axis(self, obs, proposal)
+            if corrected is not None:
+                return corrected
+
         key = proposal["kind"], proposal["size"]
         if key[0] == "bolt" and proposal.get("source_pose") != "flat":
             return None
