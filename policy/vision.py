@@ -840,9 +840,12 @@ def _infer(obs, context):
     slots = role_slots(instruction, clauses) if release_option("RC_DITTO_ORDER_BINDING") == "1" else []
     scoped_tray_order = (len(slots) >= 2 and slots[0][0] == "washer" and slots[0][1] is not None
                          and slots[0][2] == "tray" and all(role[2] != "tray" for role in slots[1:]))
-    if not scoped_tray_order:
+    post_then_tray = (len(slots) == 2 and slots[0][0] == "washer" and slots[0][2] == "bolt"
+                      and slots[1][0] == "nut" and slots[1][1] is not None and slots[1][2] == "tray")
+    scoped_order = scoped_tray_order or post_then_tray
+    if not scoped_order:
         slots = []
-    has_guard = scoped_tray_order and context is not None and context.order_guard is True
+    has_guard = scoped_order and context is not None and context.order_guard is True
     use_fallback = False
     if context is not None:
         context.ordered_tray_washer = scoped_tray_order
@@ -872,7 +875,14 @@ def _infer(obs, context):
     targets = (_targets(reference_cameras, reference_before, reference_goal, fixture, board)
                if board.strip() else [])
     ordered_tray = [(kind, size) for kind, size, destination, _ in slots if destination == "tray"]
-    may_add_tray = scoped_tray_order and (context is None or context.order_guard is not False)
+    if post_then_tray:
+        tray_key = ordered_tray[0]
+        targets = [
+            (tray_key if destination == "tray" else keys, destination, local, orientation, score)
+            for keys, destination, local, orientation, score in targets
+            if destination != "tray" or (tray_key in keys if isinstance(keys, list) else tray_key == keys)
+        ]
+    may_add_tray = scoped_order and (context is None or context.order_guard is not False)
     if may_add_tray and len(ordered_tray) == 1 and not any(target[1] == "tray" for target in targets):
         key = ordered_tray[0]
         if key in PARTS:
@@ -941,7 +951,7 @@ def _infer(obs, context):
                 bolt["target"][2] += PARTS[("washer", washer["size"])][0]
                 bolt["support"] = "washer"
     proposals = _ordered_proposals(proposals, instruction, fixture)
-    if not scoped_tray_order:
+    if not scoped_order:
         return proposals
     first = slots[0]
     starts_correctly = bool(proposals and (proposals[0]["kind"], proposals[0]["size"], proposals[0]["destination"])
@@ -978,6 +988,35 @@ class Vision:
 
     def infer(self, obs):
         return _infer(obs, self)
+
+    def staged_bolt_moving(self, obs, previous, staging_target):
+        if previous is None or self.initial_images is None or self.episode != obs["episode_id"]:
+            return False
+        region = np.asarray(staging_target) + np.array(
+            [[x, y, z] for x in (-.06, .06) for y in (-.06, .06) for z in (-.015, .07)])
+        for name in ("left", "right"):
+            if name not in previous or name not in obs["images"] or name not in self.cameras:
+                return False
+            before, after = _decode(previous[name]), _decode(obs["images"][name])
+            initial = self.initial_images[name]
+            if before is None or after is None or before.shape != after.shape or initial.shape != after.shape:
+                return False
+            outline = cv2.convexHull(np.round(self.cameras[name].project(region)).astype(np.int32))
+            x, y, w, h = cv2.boundingRect(outline)
+            x0, x1 = max(0, x), min(after.shape[1], x + w)
+            y0, y1 = max(0, y), min(after.shape[0], y + h)
+            if x0 >= x1 or y0 >= y1:
+                return False
+            crop = np.s_[y0:y1, x0:x1]
+            before, after, initial = before[crop], after[crop], initial[crop]
+            mask = np.zeros(after.shape[:2], np.uint8)
+            cv2.fillConvexPoly(mask, outline - np.array([x0, y0], np.int32), 1)
+            foreground = (_source_masks(before, initial) | _source_masks(after, initial)) & mask
+            changed = (cv2.absdiff(before, after).max(axis=2) > 30) & foreground
+            count = cv2.countNonZero(changed)
+            if count < 170 or 3 * count < cv2.countNonZero(foreground):
+                return False
+        return True
 
     def refine_staged_bolt(self, obs, proposal, staging_target):
         if self.fixture is None or self.episode != obs["episode_id"]:
